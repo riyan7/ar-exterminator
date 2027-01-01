@@ -10,11 +10,10 @@
   video{object-fit:cover}
   #info{position:fixed;top:0;left:0;right:0;padding:.7rem;background:#000a;text-align:center}
   #bar{position:fixed;bottom:1.5rem;left:0;right:0;display:flex;justify-content:center;gap:.8rem}
+  button:disabled{opacity:.35}
   button{padding:1rem 1.2rem;border:0;border-radius:10px;font-size:1rem;color:#fff;background:#2563eb}
   #shoot{background:#dc2626}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 </head>
 <body>
 <video id="cam" playsinline muted></video>
@@ -22,8 +21,8 @@
 <div id="info">Tekan MULAI</div>
 <div id="bar">
   <button id="go">▶ MULAI</button>
-  <button id="lock">👕 Ingat baju</button>
-  <button id="shoot">🔫 Tembak</button>
+  <button id="lock" disabled>👕 Ingat baju</button>
+  <button id="shoot" disabled>🔫 Tembak</button>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -70,9 +69,9 @@ let locked=null, lastSeen=0;
 
 async function detect(){
   try{
-    const found=await model.detect(cam);
-    people=found.filter(o=>o.class==='person'&&o.score>.5)
-      .map(o=>({bbox:o.bbox, match:target?similar(target,signature(o.bbox)):1}));
+    const found=model.detectForVideo(cam,performance.now()).detections;
+    people=found.map(o=>{const q=o.boundingBox; const bbox=[q.originX,q.originY,q.width,q.height];
+      return {bbox, match:target?similar(target,signature(bbox)):1};});
     const m=mapping(), cx=m.W/2, cy=m.H/2;
     let best=null, bestD=Infinity;
     for(const p of people){
@@ -114,16 +113,48 @@ function draw(){
   requestAnimationFrame(draw);
 }
 
+const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite';
+const info=t=>$('info').textContent=t;
+
+async function download(url){                    // unduh sambil menampilkan kemajuan
+  const res=await fetch(url);
+  if(!res.ok) throw new Error('server menjawab '+res.status);
+  const reader=res.body.getReader(), parts=[];
+  let got=0;
+  for(;;){
+    const {done,value}=await reader.read();
+    if(done) break;
+    parts.push(value); got+=value.length;
+    info(`3/4 Mengunduh model: ${(got/1048576).toFixed(1)} MB`);
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
+
 $('go').onclick=async()=>{
-  $('go').remove();
+  $('go').style.display='none';
+  let step='membuka kamera';
+  const slow=setTimeout(()=>info($('info').textContent+' (lama, cek internet)'),45000);
   try{
-    $('info').textContent='Membuka kamera...';
+    info('1/4 Membuka kamera...');
     cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:640}},audio:false});
     await cam.play();
-    $('info').textContent='Memuat model deteksi (butuh internet)...';
-    model=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    step='memuat pustaka'; info('2/4 Memuat pustaka deteksi...');
+    const {FilesetResolver,ObjectDetector}=await import(LIB+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(LIB+'/wasm');
+    step='mengunduh model';
+    const data=await download(MODEL);
+    step='menyiapkan model'; info('4/4 Menyiapkan model...');
+    model=await ObjectDetector.createFromOptions(files,{
+      baseOptions:{modelAssetBuffer:data}, runningMode:'VIDEO',
+      scoreThreshold:.4, maxResults:5, categoryAllowlist:['person']
+    });
+    $('lock').disabled=$('shoot').disabled=false;
     detect(); draw();
-  }catch(e){ $('info').textContent='Gagal: '+e.message; }
+  }catch(e){
+    info(`Gagal saat ${step}: ${e.message}`);
+    $('go').style.display='';
+  }finally{ clearTimeout(slow); }
 };
 // opsional: hanya kunci orang dengan baju yang sama seperti yang direkam
 $('lock').onclick=()=>{
