@@ -215,38 +215,83 @@ if(invited) tab='duo';
 const online=()=>!!(net.conn&&net.conn.open);
 const send=o=>{if(online()) net.conn.send(o);};
 const hello=()=>send({t:'hello',name:save.name,photo:save.photo});
+// Isi dengan server TURN sendiri jika beda jaringan tetap gagal, contoh:
+// [{urls:'turn:alamat:3478',username:'user',credential:'sandi'}]
+const TURN=[];
+let timer=0, busy=false;
+function setStatus(t){ net.status=t; if(!playing) showMenu(); }
 function leave(msg){
+  clearTimeout(timer);
   const p=net.peer; net={peer:null,conn:null,host:false,code:'',mate:null};
   if(p) p.destroy();
   showMenu(msg);
 }
 function newPeer(id){
-  if(!window.Peer){ showMenu('Layanan online gagal dimuat, cek internet'); return null; }
-  const p=id?new Peer(id):new Peer();
-  p.on('error',e=>{ if(net.peer===p) leave('Koneksi gagal: '+e.type); });
+  if(!window.Peer){ showMenu('Layanan online gagal dimuat, cek internet lalu muat ulang'); return null; }
+  const p=new Peer(id,TURN.length?{config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},...TURN]}}:{});
+  p.on('disconnected',()=>setTimeout(()=>reconnect(p),1000));
+  p.on('error',e=>{
+    if(net.peer!==p) return;
+    if(e.type==='peer-unavailable') return retry('Room tidak ditemukan. Cek kode dan pastikan host masih membuka game');
+    if((net.ready&&net.host||online())&&['network','socket-error','server-error','disconnected'].includes(e.type)) return;
+    leave('Koneksi gagal: '+e.type);
+  });
   return net.peer=p;
 }
+function reconnect(p){ if(p&&net.peer===p&&!p.destroyed&&p.disconnected) p.reconnect(); }
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden) reconnect(net.peer); });
 function bind(c){
   net.conn=c;
-  c.on('open',()=>{hello(); if(!playing) showMenu();});
-  c.on('data',onData);
-  c.on('close',()=>{ if(net.conn===c) leave('Teman terputus'); });
+  c.on('open',()=>{
+    if(net.conn!==c) return;
+    clearTimeout(timer); hello(); setStatus('Terhubung');
+  });
+  c.on('data',d=>{ if(net.conn===c) onData(d); });
+  c.on('close',()=>{
+    if(net.conn!==c) return;
+    if(!net.host) return leave('Host terputus');
+    net.conn=null; net.mate=null; net.status='Teman terputus, room masih aktif'; showMenu();
+  });
 }
+function drop(){ const old=net.conn; net.conn=null; if(old) old.close(); }
 function createRoom(){
   const code=Math.random().toString(36).slice(2,7).toUpperCase(), p=newPeer('arx7-'+code);
   if(!p) return;
   net.host=true; net.code=code;
-  p.on('connection',c=>{ if(net.conn) c.on('open',()=>c.close()); else bind(c); });
-  showMenu();
+  timer=setTimeout(()=>leave('Server tidak merespons, coba lagi'),12000);
+  p.on('open',()=>{ clearTimeout(timer); net.ready=true; if(!online()) setStatus('Room aktif, undang teman'); });
+  p.on('connection',c=>{
+    if(online()&&c.peer!==net.conn.peer) return c.on('open',()=>c.close());   // room sudah penuh
+    drop(); bind(c); setStatus('Teman sedang menyambung...');
+  });
+  setStatus('Menyiapkan room...');
 }
 async function joinRoom(code){
   code=code.toUpperCase().trim();
-  if(!code||!await prepare()) return;
+  if(busy||net.peer) return;
+  if(!code) return showMenu('Isi kode room dulu');
+  busy=true; showMenu('Menunggu izin kamera, tekan Izinkan...'); const ok=await prepare(); busy=false;
+  if(!ok) return;
   const p=newPeer(); if(!p) return;
-  net.code=code;
-  p.on('open',()=>bind(p.connect('arx7-'+code,{reliable:true})));
-  showMenu('Menghubungkan...');
+  net.code=code; net.tries=0;
+  timer=setTimeout(()=>leave('Server tidak merespons, coba lagi'),12000);
+  p.on('open',()=>{ if(!net.tries) attempt(); });
+  setStatus('Menghubungkan ke server...');
 }
+function attempt(){
+  clearTimeout(timer);
+  if(!net.peer||online()) return;
+  if(net.tries>=3) return leave(net.why||'Tidak bisa tersambung ke host. Coba pakai WiFi atau hotspot yang sama');
+  net.tries++; drop();
+  if(!net.peer.open){                 // server sedang terputus: sambung ulang dulu
+    reconnect(net.peer); timer=setTimeout(attempt,3000);
+    return setStatus('Menyambung ulang ke server...');
+  }
+  bind(net.peer.connect('arx7-'+net.code,{reliable:true}));
+  timer=setTimeout(attempt,15000);
+  setStatus(`Mencari room, percobaan ${net.tries} dari 3...`);
+}
+function retry(why){ net.why=why; clearTimeout(timer); timer=setTimeout(attempt,2000); }
 async function invite(){
   const url=location.origin+location.pathname+'?room='+net.code;
   try{
@@ -359,11 +404,11 @@ function showMenu(message=''){
       const i=input(invited,'Kode room dari teman'); i.maxLength=5;
       btn('🔗 Gabung room',()=>joinRoom(i.value));
     } else {
-      list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b></p>`;
+      list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b><br><small>${esc(net.status||'')}</small></p>`;
       card(avatar(save),`<b>${esc(save.name)}</b><small>Kamu</small>`,net.host?'HOST':'TAMU',null,true);
       const mate=net.mate;
       card(avatar(mate||{}),`<b>${mate?esc(mate.name):'Menunggu teman...'}</b>`,online()?'SIAP':'...',null);
-      if(net.host){ btn('📨 Undang teman',invite); if(online()) btn('▶ Pilih stage',()=>{tab='stage';showMenu();}); }
+      if(net.host){ if(net.ready) btn('📨 Undang teman',invite); if(online()) btn('▶ Pilih stage',()=>{tab='stage';showMenu();}); }
       else btn('Menunggu host memilih stage',null);
       btn('✖ Keluar room',()=>leave());
     }
