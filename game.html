@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <title>AR Exterminator</title>
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
@@ -64,6 +64,12 @@ nav button.on{color:#fff;border-color:#ffc62b}
 .field{display:block;width:100%;padding:.8rem;margin-bottom:.6rem;border-radius:6px;border:1px solid #24506b;background:#0d2231;color:#fff;font:inherit;text-align:center;user-select:text}
 nav button{font-size:.78rem;padding:.8rem .2rem}
 .wrap>header .ava{margin-right:.5rem}
+#players{flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:4px}
+#players.hidden{display:none}
+#players .chip{display:flex;font-size:.7rem;line-height:1.15}
+#players .chip.me{outline:2px solid #ffc62b}
+#players .ava{width:32px;height:32px}
+#controls button,canvas{-webkit-touch-callout:none}
 </style>
 </head>
 <body>
@@ -92,7 +98,7 @@ const STAGES=[
 const WEAPONS={
   pistol: {name:'Pistol', mag:12,rate:350, dmg:1,area:0,  price:0,   reload:1100},
   knife:  {name:'Pisau',  mag:Infinity,rate:500,dmg:2,area:15,price:150,reload:0},
-  rifle:  {name:'Senapan',mag:30,rate:130, dmg:1,area:0,  price:400, reload:1600},
+  rifle:  {name:'Senapan Mesin',mag:100,rate:80,dmg:1,area:0,aim:14,price:400,reload:2000},
   grenade:{name:'Granat', mag:3, rate:1200,dmg:6,area:160,price:800, reload:2200}
 };
 const UPGRADES={
@@ -208,90 +214,121 @@ function setPhoto(file){
 }
 
 /* ===== 2 PEMAIN (PeerJS, pembuat room = host) ===== */
-let net={peer:null,conn:null,host:false,code:'',mate:null}, duo=false, me=0, head=0, lastSend=0, run=0;
-let score=[{k:0,p:0},{k:0,p:0}];
+const BROKER='wss://broker.emqx.io:8084/mqtt', MAX=5;
+const myId=Math.random().toString(36).slice(2,10);
+let net={client:null,host:false,code:'',players:[],ready:false,status:''};
+let roster=[], score={}, gameId=0, inGame=false, head=0, lastSend=0, run=0, seen={}, hostSeen=0, joinAt=0;
 const invited=(new URLSearchParams(location.search).get('room')||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
 if(invited) tab='duo';
-const online=()=>!!(net.conn&&net.conn.open);
-const send=o=>{if(online()) net.conn.send(o);};
-const hello=()=>send({t:'hello',name:save.name,photo:save.photo});
-// Isi dengan server TURN sendiri jika beda jaringan tetap gagal, contoh:
-// [{urls:'turn:alamat:3478',username:'user',credential:'sandi'}]
-const TURN=[];
-let timer=0, busy=false;
-function setStatus(t){ net.status=t; if(!playing) showMenu(); }
+const isGuest=()=>!!net.client&&!net.host;
+const profile=()=>({id:myId,name:save.name,photo:save.photo});
+const clean=p=>({id:String(p.id).replace(/[^a-z0-9]/g,'').slice(0,12),name:String(p.name).slice(0,14),photo:safePhoto(p.photo)});
+const pub=(to,o,q=1)=>{ if(net.client) net.client.publish(`arx7/${net.code}/${to}`,JSON.stringify(o),{qos:q}); };
+const toHost=(o,q)=>pub('h',o,q), toAll=(o,q)=>pub('g',o,q);
+function refresh(){ if(!inGame) showMenu(); }
+function status(t){ net.status=t; refresh(); }
+function lobby(){ toAll({t:'lobby',players:net.players}); refresh(); }
+function hello(){
+  if(!net.client) return;
+  if(net.host){ net.players[0]=profile(); lobby(); }
+  else toHost({t:'hello',p:profile()});
+}
 function leave(msg){
-  clearTimeout(timer);
-  const p=net.peer; net={peer:null,conn:null,host:false,code:'',mate:null};
-  if(p) p.destroy();
+  const c=net.client;
+  if(c){
+    if(net.host) toAll({t:'bye'}); else toHost({t:'bye',id:myId});
+    c.end();
+  }
+  net={client:null,host:false,code:'',players:[],ready:false,status:''};
   showMenu(msg);
 }
-function newPeer(id){
-  if(!window.Peer){ showMenu('Layanan online gagal dimuat, cek internet lalu muat ulang'); return null; }
-  const p=new Peer(id,TURN.length?{config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},...TURN]}}:{});
-  p.on('disconnected',()=>setTimeout(()=>reconnect(p),1000));
-  p.on('error',e=>{
-    if(net.peer!==p) return;
-    if(e.type==='peer-unavailable') return retry('Room tidak ditemukan. Cek kode dan pastikan host masih membuka game');
-    if((net.ready&&net.host||online())&&['network','socket-error','server-error','disconnected'].includes(e.type)) return;
-    leave('Koneksi gagal: '+e.type);
+function connect(code,host){
+  if(!window.mqtt) return showMenu('Layanan online gagal dimuat, cek internet lalu muat ulang');
+  const opt={clientId:'arx7_'+myId,connectTimeout:10000,reconnectPeriod:2000,queueQoSZero:false};
+  if(!host) opt.will={topic:`arx7/${code}/h`,payload:JSON.stringify({t:'bye',id:myId}),qos:1};
+  const c=mqtt.connect(BROKER,opt);
+  net={client:c,host,code,players:host?[profile()]:[],ready:false,status:'Menghubungi server...'};
+  seen={}; hostSeen=joinAt=Date.now();
+  c.on('connect',()=>c.subscribe(`arx7/${code}/${host?'h':'g'}`,{qos:1},err=>{
+    if(net.client!==c) return;
+    if(err) return leave('Gagal masuk room, coba lagi');
+    if(host){ net.ready=true; status('Room aktif, undang teman'); }
+    else { hello(); status('Mencari host...'); }
+  }));
+  c.on('message',(topic,data)=>{
+    if(net.client!==c) return;
+    let d; try{ d=JSON.parse(data.toString()); }catch(e){ return; }
+    if(net.host) onHost(d); else onGuest(d);
   });
-  return net.peer=p;
+  c.on('close',()=>{ if(net.client===c&&net.status!=='Server terputus, menyambung ulang...') status('Server terputus, menyambung ulang...'); });
+  c.on('error',e=>console.warn(e));
+  refresh();
 }
-function reconnect(p){ if(p&&net.peer===p&&!p.destroyed&&p.disconnected) p.reconnect(); }
-document.addEventListener('visibilitychange',()=>{ if(!document.hidden) reconnect(net.peer); });
-function bind(c){
-  net.conn=c;
-  c.on('open',()=>{
-    if(net.conn!==c) return;
-    clearTimeout(timer); hello(); setStatus('Terhubung');
-  });
-  c.on('data',d=>{ if(net.conn===c) onData(d); });
-  c.on('close',()=>{
-    if(net.conn!==c) return;
-    if(!net.host) return leave('Host terputus');
-    net.conn=null; net.mate=null; net.status='Teman terputus, room masih aktif'; showMenu();
-  });
+function createRoom(){ connect(Math.random().toString(36).slice(2,7).toUpperCase().padEnd(5,'X'),true); }
+function joinRoom(code){
+  code=code.toUpperCase().replace(/[^A-Z0-9]/g,'');
+  if(code.length!==5) return showMenu('Kode room harus 5 karakter');
+  prepare();                              // izin kamera berjalan bersamaan dengan koneksi
+  connect(code,false);
 }
-function drop(){ const old=net.conn; net.conn=null; if(old) old.close(); }
-function createRoom(){
-  const code=Math.random().toString(36).slice(2,7).toUpperCase(), p=newPeer('arx7-'+code);
-  if(!p) return;
-  net.host=true; net.code=code;
-  timer=setTimeout(()=>leave('Server tidak merespons, coba lagi'),12000);
-  p.on('open',()=>{ clearTimeout(timer); net.ready=true; if(!online()) setStatus('Room aktif, undang teman'); });
-  p.on('connection',c=>{
-    if(online()&&c.peer!==net.conn.peer) return c.on('open',()=>c.close());   // room sudah penuh
-    drop(); bind(c); setStatus('Teman sedang menyambung...');
-  });
-  setStatus('Menyiapkan room...');
-}
-async function joinRoom(code){
-  code=code.toUpperCase().trim();
-  if(busy||net.peer) return;
-  if(!code) return showMenu('Isi kode room dulu');
-  busy=true; showMenu('Menunggu izin kamera, tekan Izinkan...'); const ok=await prepare(); busy=false;
-  if(!ok) return;
-  const p=newPeer(); if(!p) return;
-  net.code=code; net.tries=0;
-  timer=setTimeout(()=>leave('Server tidak merespons, coba lagi'),12000);
-  p.on('open',()=>{ if(!net.tries) attempt(); });
-  setStatus('Menghubungkan ke server...');
-}
-function attempt(){
-  clearTimeout(timer);
-  if(!net.peer||online()) return;
-  if(net.tries>=3) return leave(net.why||'Tidak bisa tersambung ke host. Coba pakai WiFi atau hotspot yang sama');
-  net.tries++; drop();
-  if(!net.peer.open){                 // server sedang terputus: sambung ulang dulu
-    reconnect(net.peer); timer=setTimeout(attempt,3000);
-    return setStatus('Menyambung ulang ke server...');
+function onHost(d){
+  if(d.t==='hello'){
+    const p=clean(d.p||{}), i=net.players.findIndex(x=>x.id===p.id);
+    if(!p.id) return;
+    if(i<0&&net.players.length>=MAX) return toAll({t:'full',to:p.id});
+    seen[p.id]=Date.now();
+    if(i<0) net.players.push(p); else net.players[i]=p;
+    net.status='Room aktif'; lobby();
+  } else if(d.t==='ping'){
+    if(net.players.some(p=>p.id===d.id)) seen[d.id]=Date.now(); else toAll({t:'who',to:d.id});
+  } else if(d.t==='bye'){
+    net.players=net.players.filter(p=>p.id!==d.id||p.id===myId); lobby();
+  } else if(d.t==='hit'&&inGame&&d.g===gameId&&score[d.id]){
+    d.ids.forEach(i=>enemies[i]&&applyHit(enemies[i],Math.min(20,+d.dmg||1),d.id));
   }
-  bind(net.peer.connect('arx7-'+net.code,{reliable:true}));
-  timer=setTimeout(attempt,15000);
-  setStatus(`Mencari room, percobaan ${net.tries} dari 3...`);
 }
-function retry(why){ net.why=why; clearTimeout(timer); timer=setTimeout(attempt,2000); }
+function onGuest(d){
+  hostSeen=Date.now();
+  if(d.t==='lobby'){
+    const list=d.players.slice(0,MAX).map(clean);
+    if(!list.some(p=>p.id===myId)) return;
+    const changed=!net.ready||JSON.stringify(list)!==JSON.stringify(net.players);
+    net.players=list; net.ready=true;
+    if(changed) status('Tersambung, menunggu host memilih stage');
+  } else if(d.t==='full'&&d.to===myId) leave('Room penuh (maksimal 5 pemain)');
+  else if(d.t==='who'&&d.to===myId) hello();
+  else if(d.t==='bye') leave('Host menutup room');
+  else if(d.t==='start'){
+    const list=d.players.map(clean);
+    if(list.some(p=>p.id===myId)) start(d.level,list,d.g);
+  } else if(d.t==='st'&&inGame&&d.g===gameId){
+    d.e.forEach(([az,el,va,ve,size,hp,dead],i)=>{
+      const e=enemies[i]||(enemies[i]={dead:0,hurt:0});
+      Object.assign(e,{az,el,va,ve,size,hp});
+      if(dead&&!e.dead){ e.dead=performance.now(); SFX.die(S.pitch); }
+    });
+    applyScore(d.score); endAt=performance.now()+d.left*1000;
+  } else if(d.t==='end'&&inGame&&d.g===gameId) finish(d);
+}
+setInterval(()=>{
+  if(!net.client) return;
+  const now=Date.now();
+  if(net.host){
+    toAll({t:'beat'},0);
+    const n=net.players.length;
+    net.players=net.players.filter(p=>p.id===myId||now-seen[p.id]<20000);
+    if(net.players.length!==n) lobby();
+  } else {
+    if(net.ready) toHost({t:'ping',id:myId},0); else hello();
+    if(!net.ready&&now-joinAt>25000) leave('Room tidak ditemukan. Cek kode dan pastikan host masih membuka game');
+    else if(net.ready&&now-hostSeen>20000) leave('Host terputus');
+  }
+},2000);
+document.addEventListener('visibilitychange',()=>{     // kembali dari aplikasi lain
+  if(document.hidden||!net.client) return;
+  hostSeen=Date.now(); for(const id in seen) seen[id]=Date.now();
+  if(!net.client.connected) net.client.reconnect(); else hello();
+});
 async function invite(){
   const url=location.origin+location.pathname+'?room='+net.code;
   try{
@@ -300,39 +337,25 @@ async function invite(){
   }catch(e){ if(e.name!=='AbortError') showMenu('Bagikan kode: '+net.code); }
 }
 function applyScore(sc){
-  const gain=sc[me].p-score[me].p;
+  const gain=Number(sc[myId]?.p||0)-(score[myId]?.p||0);
   if(gain>0){save.points+=gain; persist();}
-  score=sc; kills=sc[0].k+sc[1].k;
-}
-function onData(d){
-  if(d.t==='hello'){ net.mate={name:String(d.name).slice(0,14),photo:safePhoto(d.photo)}; if(playing) chips(); else showMenu(); }
-  else if(d.t==='start'&&!net.host) start(d.level);
-  else if(d.t==='hit'&&net.host&&playing) d.ids.forEach(i=>enemies[i]&&applyHit(enemies[i],d.dmg,1));
-  else if(d.t==='st'&&!net.host){
-    d.e.forEach(([az,el,va,ve,size,hp,dead],i)=>{
-      const e=enemies[i]||(enemies[i]={dead:0,hurt:0});
-      Object.assign(e,{az,el,va,ve,size,hp});
-      if(dead&&!e.dead){ e.dead=performance.now(); if(playing) SFX.die(S.pitch); }
-    });
-    applyScore(d.score); endAt=performance.now()+d.left*1000;
-  } else if(d.t==='end'&&!net.host) finish(d);
+  score=sc; kills=Object.values(sc).reduce((n,x)=>n+Number(x.k),0);
 }
 function chips(){
   const box=$('players'); box.innerHTML=''; box.classList.remove('hidden');
-  const list=[]; list[me]=save; if(duo) list[1-me]=net.mate||{name:'Teman'};
-  list.forEach((p,i)=>{
+  roster.forEach(p=>{
     const c=document.createElement('div'), t=document.createElement('div');
-    c.className='chip'; t.innerHTML=`<b>${esc(p.name)}</b><div id="p${i}"></div>`;
+    c.className='chip'+(p.id===myId?' me':''); t.innerHTML=`<b>${esc(p.name)}</b><div id="p_${p.id}"></div>`;
     c.append(avatar(p),t); box.appendChild(c);
   });
 }
 function finish(d){
-  applyScore(d.score);
-  if(d.win){ save.points+=d.bonus; save.unlocked=Math.max(save.unlocked,Math.min(level+1,STAGES.length-1)); persist(); }
-  let msg=d.win?`✅ Stage ${level+1} bersih! Bonus ${d.bonus}`:'⏱ Waktu habis, coba lagi';
-  if(duo){
-    const mate=esc(net.mate?net.mate.name:'Teman'), a=score[me], b=score[1-me];
-    msg+=`<br>Kamu: ${a.p} poin (${a.k} kill)<br>${mate}: ${b.p} poin (${b.k} kill)<br>${a.p===b.p?'Seri!':'🏆 MVP: '+(a.p>b.p?'Kamu':mate)}`;
+  inGame=false; applyScore(d.score);
+  if(d.win){ save.points+=Number(d.bonus); save.unlocked=Math.max(save.unlocked,Math.min(level+1,STAGES.length-1)); persist(); }
+  let msg=d.win?`✅ Stage ${level+1} bersih! Bonus ${Number(d.bonus)}`:'⏱ Waktu habis, coba lagi';
+  if(roster.length>1){
+    const rank=roster.map(p=>({p,sc:score[p.id]||{k:0,p:0}})).sort((a,b)=>b.sc.p-a.sc.p);
+    msg+=rank.map(({p,sc},i)=>`<br>${['🥇','🥈','🥉','4.','5.'][i]} ${esc(p.name)}${p.id===myId?' (kamu)':''}: ${Number(sc.p)} poin, ${Number(sc.k)} kill`).join('');
   }
   showMenu(msg);
 }
@@ -363,14 +386,14 @@ function card(icon,html,tag,fn,on,off){
   $('list').appendChild(b);
 }
 function showMenu(message=''){
-  playing=false; run++;
+  playing=false; inGame=false; firing=false; run++;
   $('players').classList.add('hidden');
   $('hud').classList.add('hidden'); $('controls').classList.add('hidden');
   const m=$('menu'), top=m.scrollTop; m.classList.remove('hidden');
   m.innerHTML=`<div class="wrap"><header><h1>AR<br>EXTERMINATOR</h1><div class="coin">⭐ ${save.points}</div></header>
     <p class="msg">${message}</p><nav></nav><div id="list"></div>
     <p class="note">Jangan arahkan kamera ke orang atau hewan asli.</p></div>`;
-  for(const [k,label] of [['stage','Misi'],['weapon','Senjata'],['up','Upgrade'],['duo','2 Pemain'],['me','Profil']]){
+  for(const [k,label] of [['stage','Misi'],['weapon','Senjata'],['up','Upgrade'],['duo','Bareng'],['me','Profil']]){
     const b=document.createElement('button');
     b.textContent=label; if(tab===k) b.className='on';
     b.onclick=()=>{tab=k;showMenu();};
@@ -379,11 +402,11 @@ function showMenu(message=''){
   if(tab==='stage') STAGES.forEach((st,i)=>{
     const lock=i>save.unlocked;
     card(enemyIcon(st),`<b>${i+1}. ${st.name}</b><small>${st.count} musuh, HP ${st.hp}, ${st.time} detik</small>${bar('Bahaya',(i+1)/STAGES.length)}`,
-      lock?'🔒':'MAIN ▶',()=>{send({t:'start',level:i});start(i);},i===save.unlocked,lock||(online()&&!net.host));
+      lock?'🔒':'MAIN ▶',()=>pick(i),i===save.unlocked,lock||isGuest());
   });
   if(tab==='weapon') for(const [k,w] of Object.entries(WEAPONS)){
     const own=save.owned.includes(k);
-    card(weaponIcon(k),`<b>${w.name}</b>${bar('Daya',w.dmg/6)}${bar('Cepat',130/w.rate)}${bar('Area',w.area/160)}`,
+    card(weaponIcon(k),`<b>${w.name}</b>${bar('Daya',w.dmg/6)}${bar('Cepat',Math.min(1,80/w.rate))}${bar('Area',w.area/160)}`,
       own?(weapon===k?'DIPAKAI':'PAKAI'):'⭐ '+w.price,()=>{
         if(!own){save.points-=w.price;save.owned.push(k);persist();}
         weapon=k; showMenu();
@@ -399,17 +422,21 @@ function showMenu(message=''){
   const btn=(text,fn,cls='item')=>{const b=document.createElement('button');b.className=cls;b.textContent=text;b.onclick=fn;list.appendChild(b);};
   const input=(value,hint)=>{const i=document.createElement('input');i.className='field';i.value=value;i.placeholder=hint;list.appendChild(i);return i;};
   if(tab==='duo'){
-    if(!net.peer){
+    if(!net.client){
       btn('➕ Buat room (jadi host)',createRoom);
       const i=input(invited,'Kode room dari teman'); i.maxLength=5;
       btn('🔗 Gabung room',()=>joinRoom(i.value));
     } else {
-      list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b><br><small>${esc(net.status||'')}</small></p>`;
-      card(avatar(save),`<b>${esc(save.name)}</b><small>Kamu</small>`,net.host?'HOST':'TAMU',null,true);
-      const mate=net.mate;
-      card(avatar(mate||{}),`<b>${mate?esc(mate.name):'Menunggu teman...'}</b>`,online()?'SIAP':'...',null);
-      if(net.host){ if(net.ready) btn('📨 Undang teman',invite); if(online()) btn('▶ Pilih stage',()=>{tab='stage';showMenu();}); }
-      else btn('Menunggu host memilih stage',null);
+      list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b><br><small>${esc(net.status)}</small><br><small>Pemain ${net.players.length} dari ${MAX}</small></p>`;
+      for(let i=0;i<MAX;i++){
+        const p=net.players[i];
+        if(p) card(avatar(p),`<b>${esc(p.name)}</b><small>${p.id===myId?'Kamu':'Siap main'}</small>`,i===0?'HOST':'P'+(i+1),null,p.id===myId);
+        else card(avatar({}),'<small>Slot kosong</small>','P'+(i+1),null,false,true);
+      }
+      if(net.host){
+        if(net.ready&&net.players.length<MAX) btn('📨 Undang teman',invite);
+        if(net.players.length>1) btn('▶ Pilih stage',()=>{tab='stage';showMenu();});
+      }
       btn('✖ Keluar room',()=>leave());
     }
   }
@@ -437,16 +464,22 @@ async function prepare(){
   }
   return true;
 }
-async function start(i){
+function pick(i){
+  const list=net.client?net.players.slice():[profile()], g=Date.now();
+  if(net.client) toAll({t:'start',level:i,players:list,g});
+  start(i,list,g);
+}
+async function start(i,list,g){
   if(!await prepare()) return;
-  duo=online(); me=duo&&!net.host?1:0;
+  roster=list; gameId=g;
   level=i; S={...STAGES[i]};
-  if(duo){ if(S.count===1) S.hp=Math.round(S.hp*1.5); else S.count=Math.ceil(S.count*1.5); }
-  score=[{k:0,p:0},{k:0,p:0}];
+  const n=roster.length;                  // makin ramai, musuh makin banyak
+  if(S.count===1) S.hp=Math.round(S.hp*(1+.6*(n-1))); else S.count=Math.ceil(S.count*(1+.4*(n-1)));
+  score=Object.fromEntries(roster.map(p=>[p.id,{k:0,p:0}]));
   kills=0; enemies=[]; fx=[]; spawned=false; reloadEnd=0; view=null;
   for(const k in WEAPONS) ammo[k]=magOf(k);
   $('menu').classList.add('hidden'); $('hud').classList.remove('hidden'); $('controls').classList.remove('hidden');
-  chips();
+  chips(); inGame=true;
   endAt=performance.now()+S.time*1000+600;
   const id=++run;
   setTimeout(()=>{ if(id!==run) return; playing=true; requestAnimationFrame(loop); },600);
@@ -454,7 +487,7 @@ async function start(i){
 
 function spawn(){
   head=Math.atan2(view.f[0],view.f[1]); spawned=true;   // posisi musuh relatif ke arah awal pemain
-  if(duo&&!net.host) return;                            // tamu menerima musuh dari host
+  if(isGuest()) return;                            // tamu menerima musuh dari host
   enemies=Array.from({length:S.count},(_,i)=>({
     az:(Math.random()*2-1)*(i<3?25:100)*RAD, el:(Math.random()*45-28)*RAD,
     va:(Math.random()<.5?-1:1)*(.001+Math.random()*.002)*S.speed, ve:(Math.random()-.5)*.003*S.speed,
@@ -521,7 +554,7 @@ function drawWeapon(now){
     box(-25,-130,50,115,'#4b5563'); box(-20,-150,40,25,'#111827'); box(-28,-30,56,100,'#1f2937');
   } else if(weapon==='rifle'){
     box(-10,-240,20,80,'#111827'); box(-28,-170,56,150,'#374151'); box(-75,-100,50,55,'#111827');
-    box(-20,-20,40,100,'#78350f');
+    box(-20,-20,40,100,'#78350f'); ellipse(34,-70,34,34,'#1f2937'); ellipse(34,-70,12,12,'#ca8a04');
   } else if(weapon==='knife'){
     ctx.fillStyle='#d1d5db';ctx.beginPath();ctx.moveTo(-18,-40);ctx.lineTo(-18,-170);ctx.lineTo(20,-210);ctx.lineTo(18,-40);ctx.fill();ctx.stroke();
     box(-34,-45,68,14,'#111827'); box(-16,-31,32,90,'#78350f');
@@ -551,12 +584,12 @@ function damage(){
     const e=enemies[i];
     if(!e||e.dead) continue;
     const p=project(e);
-    if(!p.front||Math.hypot(p.x-W/2,p.y-H/2)>e.size/2+18+w.area) continue;
+    if(!p.front||Math.hypot(p.x-W/2,p.y-H/2)>e.size/2+18+w.area+(w.aim||0)) continue;
     ids.push(i);
-    if(me===1){ e.hurt=performance.now()+90; SFX.hit(S.pitch); } else applyHit(e,dmg,0);
+    if(isGuest()){ e.hurt=performance.now()+90; SFX.hit(S.pitch); } else applyHit(e,dmg,myId);
     if(!w.area) break;
   }
-  if(me===1&&ids.length) send({t:'hit',ids,dmg});
+  if(isGuest()&&ids.length) toHost({t:'hit',id:myId,g:gameId,ids,dmg},0);
 }
 function applyHit(e,dmg,who){
   if(e.dead) return;
@@ -564,7 +597,7 @@ function applyHit(e,dmg,who){
   e.hp-=dmg; e.hurt=now+90;
   if(e.hp>0) return SFX.hit(S.pitch);
   e.dead=now; kills++; score[who].k++; score[who].p+=S.points;
-  if(who===me){save.points+=S.points; persist();}
+  if(who===myId){save.points+=S.points; persist();}
   SFX.die(S.pitch);
 }
 function reload(){
@@ -626,30 +659,41 @@ function loop(now){
   $('ammoUI').textContent=`${WEAPONS[weapon].name} ${ammo[weapon]===Infinity?'∞':ammo[weapon]}`;
   $('pointUI').textContent=`⭐ ${save.points}`;
 
-  score.forEach((sc,i)=>{ const el=$('p'+i); if(el) el.textContent=`${sc.p} poin, ${sc.k} kill`; });
-  if(me===0){
+  for(const p of roster){
+    const el=$('p_'+p.id), sc=score[p.id];
+    if(el&&sc) el.textContent=`${Number(sc.p)} poin, ${Number(sc.k)} kill`;
+  }
+  if(firing&&weapon==='rifle') shoot();
+  if(!isGuest()){
     const win=kills>=S.count&&enemies.every(e=>now-e.dead>900);
     const over=win||(!left&&kills<S.count);
-    if(duo&&(over||now-lastSend>100)){
+    if(net.client&&!over&&now-lastSend>200){
       lastSend=now;
-      send({t:'st',score,left,e:enemies.map(e=>[e.az,e.el,e.va,e.ve,e.size,e.hp,e.dead?1:0])});
+      const r=v=>+v.toFixed(4);
+      toAll({t:'st',g:gameId,score,left,e:enemies.map(e=>[r(e.az),r(e.el),r(e.va),r(e.ve),r(e.size),e.hp,e.dead?1:0])},0);
     }
     if(over){
-      const end={t:'end',win,bonus:win?left*5:0,score};
-      send(end); return finish(end);
+      const end={t:'end',g:gameId,win,bonus:win?left*5:0,score};
+      if(net.client) toAll(end);
+      return finish(end);
     }
   }
   requestAnimationFrame(loop);
 }
 
 /* ===== KONTROL ===== */
-$('shootBtn').onpointerdown=shoot;
+let firing=false;                      // tahan tombol untuk senapan mesin
+const press=()=>{firing=true;shoot();};
+addEventListener('pointerup',()=>firing=false);
+addEventListener('pointercancel',()=>firing=false);
+addEventListener('contextmenu',e=>e.preventDefault());
+$('shootBtn').onpointerdown=press;
 $('reloadBtn').onpointerdown=reload;
 $('switchBtn').onpointerdown=()=>{
   const o=save.owned;
   weapon=o[(o.indexOf(weapon)+1)%o.length]; reloadEnd=0;
 };
-canvas.onpointerdown=shoot;
+canvas.onpointerdown=press;
 canvas.onpointermove=e=>{
   if(orient||!e.buttons) return;
   yaw-=e.movementX/focal; pitch=Math.max(-1.2,Math.min(1.2,pitch+e.movementY/focal));
