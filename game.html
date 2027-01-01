@@ -70,6 +70,22 @@ nav button{font-size:.78rem;padding:.8rem .2rem}
 #players .chip.me{outline:2px solid #ffc62b}
 #players .ava{width:32px;height:32px}
 #controls button,canvas{-webkit-touch-callout:none}
+#controls #backBtn{right:calc(.6rem + env(safe-area-inset-right,0px));top:calc(3.2rem + env(safe-area-inset-top,0px));width:44px;height:44px;font-size:1.1rem}
+#pause{position:fixed;inset:0;z-index:4;background:#07131cd9;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:1rem;text-align:center}
+#pause button{width:100%;max-width:300px;justify-content:center;margin-top:.7rem}
+#weaponBar{position:fixed;right:calc(1.2rem + env(safe-area-inset-right,0px));bottom:8rem;display:flex;flex-direction:column;gap:6px;z-index:2}
+#controls #weaponBar button{position:static;width:56px;height:56px;padding:2px;border-radius:12px;background:#07131cbb;border:2px solid #ffffff44;font-size:.65rem;line-height:1}
+#controls #weaponBar button.on{border-color:#ffc62b;background:#1c4056ee}
+#weaponBar canvas{position:static;display:block;width:36px;height:36px;margin:auto;background:#d9e4ea;border-radius:50%}
+#voice{position:fixed;left:calc(1rem + env(safe-area-inset-left,0px));bottom:7rem;display:flex;flex-direction:column-reverse;gap:6px;z-index:6}
+#voice button{width:52px;height:52px;border-radius:50%;border:2px solid #ffffff55;background:#07131cdd;color:#fff;font-size:1.2rem;touch-action:none}
+#voice button.on{background:#15803d}
+#voice small{position:absolute;left:60px;bottom:14px;white-space:nowrap;text-shadow:0 0 4px #000;font-size:.75rem}
+.wrap{padding-bottom:13rem}
+@media (orientation:landscape){
+  #weaponBar{flex-direction:row;right:8.5rem;bottom:1rem}
+  #voice{bottom:5.5rem}
+}
 </style>
 </head>
 <body>
@@ -77,9 +93,17 @@ nav button{font-size:.78rem;padding:.8rem .2rem}
 <canvas id="game"></canvas>
 <div id="hud" class="hidden"><div id="stageUI"></div><div id="killUI"></div><div id="timeUI"></div><div id="ammoUI"></div><div id="pointUI"></div></div>
 <div id="controls" class="hidden">
-  <button id="switchBtn">🔁</button><button id="reloadBtn">🔄</button><button id="shootBtn">🎯</button>
+  <button id="backBtn">✖</button><div id="weaponBar"></div><button id="reloadBtn">🔄</button><button id="shootBtn">🎯</button>
 </div>
 <div id="players" class="hidden"></div>
+<div id="voice" class="hidden">
+  <button id="talkBtn" class="hidden">🗣️</button><button id="micBtn">🎙️</button><button id="spkBtn">🔊</button><small id="voiceInfo"></small>
+</div>
+<div id="pause" class="hidden">
+  <h1>Keluar permainan?</h1><p id="pauseNote"></p>
+  <button id="resumeBtn" class="item on">▶ Lanjut main</button>
+  <button id="quitBtn" class="item">✖ Keluar ke menu</button>
+</div>
 <div id="menu"></div>
 
 <script>
@@ -239,6 +263,7 @@ function leave(msg){
     if(net.host) toAll({t:'bye'}); else toHost({t:'bye',id:myId});
     c.end();
   }
+  micOff();
   net={client:null,host:false,code:'',players:[],ready:false,status:''};
   showMenu(msg);
 }
@@ -255,10 +280,11 @@ function connect(code,host){
     if(host){ net.ready=true; status('Room aktif, undang teman'); }
     else { hello(); status('Mencari host...'); }
   }));
+  c.on('connect',()=>c.subscribe(`arx7/${code}/v`));
   c.on('message',(topic,data)=>{
     if(net.client!==c) return;
     let d; try{ d=JSON.parse(data.toString()); }catch(e){ return; }
-    if(net.host) onHost(d); else onGuest(d);
+    if(topic.endsWith('/v')) onVoice(d); else if(net.host) onHost(d); else onGuest(d);
   });
   c.on('close',()=>{ if(net.client===c&&net.status!=='Server terputus, menyambung ulang...') status('Server terputus, menyambung ulang...'); });
   c.on('error',e=>console.warn(e));
@@ -309,6 +335,7 @@ function onGuest(d){
     });
     applyScore(d.score); endAt=performance.now()+d.left*1000;
   } else if(d.t==='end'&&inGame&&d.g===gameId) finish(d);
+  else if(d.t==='abort'&&inGame&&d.g===gameId) showMenu('Host menghentikan permainan');
 }
 setInterval(()=>{
   if(!net.client) return;
@@ -341,6 +368,101 @@ function applyScore(sc){
   if(gain>0){save.points+=gain; persist();}
   score=sc; kills=Object.values(sc).reduce((n,x)=>n+Number(x.k),0);
 }
+/* ===== PILIH SENJATA SAAT MAIN ===== */
+function weaponBar(){
+  const bar=$('weaponBar'); bar.innerHTML='';
+  for(const k of Object.keys(WEAPONS).filter(k=>save.owned.includes(k))){
+    const b=document.createElement('button'), n=document.createElement('span');
+    b.className=k===weapon?'on':''; n.id='am_'+k;
+    b.append(weaponIcon(k),n);
+    b.onpointerdown=()=>{
+      if(k===weapon) return;
+      weapon=k; reloadEnd=0; firing=false; lastShot=performance.now()-WEAPONS[k].rate+200;
+      weaponBar();
+    };
+    bar.appendChild(b);
+  }
+}
+
+/* ===== OBROLAN SUARA (lewat server room) ===== */
+// mode 0 = mikrofon mati, 1 = tahan untuk bicara, 2 = mikrofon terbuka
+let micMode=0, speaker=true, mic=null, meter=null, recorder=null, voiceTimer=0, talking=false, infoTimer=0;
+const playAt={};
+function voiceInfo(text){
+  $('voiceInfo').textContent=text; clearTimeout(infoTimer);
+  infoTimer=setTimeout(()=>$('voiceInfo').textContent='',2000);
+}
+function voiceUI(){
+  $('voice').classList.toggle('hidden',!net.client);
+  $('talkBtn').classList.toggle('hidden',micMode!==1);
+  $('talkBtn').classList.toggle('on',talking);
+  $('micBtn').classList.toggle('on',micMode>0);
+  $('micBtn').textContent=['🎙️','✋','🔴'][micMode];
+  $('spkBtn').textContent=speaker?'🔊':'🔇';
+}
+function record(maxMs){
+  if(!mic||!net.client||recorder) return;
+  const type=['audio/mp4;codecs=mp4a.40.2','audio/webm;codecs=opus'].find(t=>MediaRecorder.isTypeSupported(t));
+  const rec=new MediaRecorder(mic,{...(type&&{mimeType:type}),audioBitsPerSecond:16000});
+  const parts=[], room=net.code, openMic=micMode===2;
+  let loud=0;
+  const level=setInterval(()=>{
+    const d=new Uint8Array(meter.fftSize); meter.getByteTimeDomainData(d);
+    for(const v of d) loud=Math.max(loud,Math.abs(v-128));
+  },100);
+  rec.ondataavailable=e=>parts.push(e.data);
+  rec.onstop=()=>{
+    clearInterval(level); clearTimeout(voiceTimer); recorder=null;
+    if(openMic&&micMode===2) record(1500);                    // potongan berikutnya
+    if(micMode===0||net.code!==room||(openMic&&loud<6)) return; // hening tidak dikirim
+    const fr=new FileReader();
+    fr.onload=()=>pub('v',{id:myId,name:save.name,a:fr.result.split(',')[1]},0);
+    fr.readAsDataURL(new Blob(parts));
+  };
+  recorder=rec; rec.start();
+  voiceTimer=setTimeout(()=>rec.state!=='inactive'&&rec.stop(),maxMs);
+}
+const stopRecord=()=>{ if(recorder&&recorder.state!=='inactive') recorder.stop(); };
+function micOff(){
+  micMode=0; talking=false; stopRecord();
+  if(mic){ mic.getTracks().forEach(t=>t.stop()); mic=null; }
+}
+async function cycleMic(){
+  initAudio();
+  const next=(micMode+1)%3;
+  if(next===0) micOff();
+  else {
+    if(!mic){
+      try{
+        mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+        meter=ac.createAnalyser(); ac.createMediaStreamSource(mic).connect(meter);
+      }catch(e){ mic=null; return voiceInfo('Mikrofon tidak diizinkan'); }
+    }
+    stopRecord(); micMode=next;
+    if(next===2) setTimeout(()=>record(1500),100);
+  }
+  voiceInfo(['Mikrofon mati','Tahan 🗣️ untuk bicara','Mikrofon terbuka'][micMode]);
+  voiceUI();
+}
+function onVoice(d){
+  if(d.id===myId||!speaker||!ac||typeof d.a!=='string'||d.a.length>100000) return;
+  const bytes=Uint8Array.from(atob(d.a),c=>c.charCodeAt(0));
+  ac.decodeAudioData(bytes.buffer,buf=>{
+    const src=ac.createBufferSource(), now=ac.currentTime;
+    src.buffer=buf; src.connect(ac.destination);
+    let t=Math.max(now,playAt[d.id]||0); if(t>now+4) t=now;   // buang antrean yang terlalu tertinggal
+    src.start(t); playAt[d.id]=t+buf.duration;
+    voiceInfo('🔊 '+String(d.name).slice(0,14));
+  },()=>voiceInfo('Format suara tidak didukung HP ini'));
+}
+$('micBtn').onclick=cycleMic;
+$('spkBtn').onclick=()=>{initAudio(); speaker=!speaker; voiceInfo(speaker?'Suara teman aktif':'Suara teman dibisukan'); voiceUI();};
+$('talkBtn').onpointerdown=e=>{
+  initAudio(); $('talkBtn').setPointerCapture(e.pointerId);
+  talking=true; voiceUI(); record(15000);
+};
+$('talkBtn').onpointerup=$('talkBtn').onpointercancel=()=>{talking=false; stopRecord(); voiceUI();};
+
 function chips(){
   const box=$('players'); box.innerHTML=''; box.classList.remove('hidden');
   roster.forEach(p=>{
@@ -386,7 +508,8 @@ function card(icon,html,tag,fn,on,off){
   $('list').appendChild(b);
 }
 function showMenu(message=''){
-  playing=false; inGame=false; firing=false; run++;
+  playing=false; inGame=false; firing=false; run++; pausedAt=0;
+  $('pause').classList.add('hidden');
   $('players').classList.add('hidden');
   $('hud').classList.add('hidden'); $('controls').classList.add('hidden');
   const m=$('menu'), top=m.scrollTop; m.classList.remove('hidden');
@@ -448,6 +571,7 @@ function showMenu(message=''){
     const f=document.createElement('input'); f.type='file'; f.accept='image/*'; f.hidden=true;
     f.onchange=()=>setPhoto(f.files[0]); l.appendChild(f); list.appendChild(l);
   }
+  voiceUI();
   m.scrollTop=top;
 }
 
@@ -479,7 +603,7 @@ async function start(i,list,g){
   kills=0; enemies=[]; fx=[]; spawned=false; reloadEnd=0; view=null;
   for(const k in WEAPONS) ammo[k]=magOf(k);
   $('menu').classList.add('hidden'); $('hud').classList.remove('hidden'); $('controls').classList.remove('hidden');
-  chips(); inGame=true;
+  chips(); weaponBar(); inGame=true;
   endAt=performance.now()+S.time*1000+600;
   const id=++run;
   setTimeout(()=>{ if(id!==run) return; playing=true; requestAnimationFrame(loop); },600);
@@ -664,6 +788,7 @@ function loop(now){
     if(el&&sc) el.textContent=`${Number(sc.p)} poin, ${Number(sc.k)} kill`;
   }
   if(firing&&weapon==='rifle') shoot();
+  for(const k of save.owned){ const el=$('am_'+k); if(el) el.textContent=ammo[k]===Infinity?'∞':ammo[k]; }
   if(!isGuest()){
     const win=kills>=S.count&&enemies.every(e=>now-e.dead>900);
     const over=win||(!left&&kills<S.count);
@@ -682,6 +807,39 @@ function loop(now){
 }
 
 /* ===== KONTROL ===== */
+/* ===== TOMBOL BACK HP & JEDA ===== */
+let pausedAt=0;
+function openPause(){
+  if(!inGame||!playing||!$('pause').classList.contains('hidden')&&pausedAt) return;
+  firing=false;
+  if(!net.client){ playing=false; pausedAt=performance.now(); }     // solo: waktu berhenti
+  $('pauseNote').textContent=!net.client?'Permainan dijeda.':net.host?'Kamu host: keluar akan menghentikan game semua pemain.':'Game tetap berjalan untuk pemain lain.';
+  $('pause').classList.remove('hidden');
+}
+function resume(){
+  $('pause').classList.add('hidden');
+  if(!pausedAt) return;
+  const d=performance.now()-pausedAt; pausedAt=0;
+  endAt+=d; if(reloadEnd) reloadEnd+=d;
+  playing=true; requestAnimationFrame(loop);
+}
+$('resumeBtn').onclick=resume;
+$('quitBtn').onclick=()=>{
+  if(net.client&&net.host) toAll({t:'abort',g:gameId});
+  showMenu('Permainan dihentikan');
+};
+$('backBtn').onclick=openPause;
+// "penahan" riwayat: tombol back menghapus penahan ini, bukan menutup game
+const guard=()=>{ if(!history.state?.game) history.pushState({game:1},''); };
+addEventListener('pointerup',guard);
+addEventListener('click',guard);
+addEventListener('popstate',()=>{
+  if(inGame) openPause();
+  else if(tab!=='stage'){ tab='stage'; showMenu(); }
+});
+// di Android, back pertama saat layar penuh hanya menutup layar penuh
+document.addEventListener('fullscreenchange',()=>{ if(!document.fullscreenElement) openPause(); });
+
 let firing=false;                      // tahan tombol untuk senapan mesin
 const press=()=>{firing=true;shoot();};
 addEventListener('pointerup',()=>firing=false);
@@ -689,10 +847,6 @@ addEventListener('pointercancel',()=>firing=false);
 addEventListener('contextmenu',e=>e.preventDefault());
 $('shootBtn').onpointerdown=press;
 $('reloadBtn').onpointerdown=reload;
-$('switchBtn').onpointerdown=()=>{
-  const o=save.owned;
-  weapon=o[(o.indexOf(weapon)+1)%o.length]; reloadEnd=0;
-};
 canvas.onpointerdown=press;
 canvas.onpointermove=e=>{
   if(orient||!e.buttons) return;
