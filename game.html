@@ -1,0 +1,377 @@
+  <!DOCTYPE html>
+  <html lang="id">
+  <head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>AR Exterminator - Stage 1</title>
+  <style>
+    * { box-sizing: border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+    body { background:#000; overflow:hidden; font-family:system-ui,sans-serif; color:#fff; touch-action:none; }
+    #stage { position:relative; width:100vw; height:100vh; }
+
+    /* Background kamera AR */
+    video#cam { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; background:#000; z-index:1; }
+    canvas#game { position:absolute; inset:0; width:100%; height:100%; z-index:2; }
+    #cam-msg { position:absolute; inset:0; background:rgba(0,0,0,0.7); display:flex; flex-direction:column;
+  align-items:center; justify-content:center; z-index:3; display:none; text-align:center; padding:1rem; }
+
+    /* Crosshair */
+    #crosshair { position:absolute; left:50%; top:50%; width:26px; height:26px; transform:translate(-50%,-50%);
+  border:3px solid #0f0; border-radius:50%; pointer-events:none; z-index:10; box-shadow:0 0 10px #0f0; }
+
+    /* Peringatan keamanan */
+    #warning { position:absolute; left:50%; top:35%; transform:translate(-50%,-50%); background:rgba(255,0,0,0.9);
+  color:#fff; padding:0.5rem 1rem; border-radius:8px; font-weight:bold; font-size:1rem; z-index:14; display:none;
+  text-align:center; }
+
+    /* HUD atas */
+    #hud { position:absolute; top:0.5rem; left:0; right:0; display:flex; justify-content:space-between; padding:0
+  0.7rem; z-index:12; pointer-events:none; text-shadow:0 0 4px #000; font-size:0.8rem; }
+    #hud > div { pointer-events:auto; background:rgba(0,0,0,0.45); padding:0.2rem 0.5rem; border-radius:6px; border:1px
+  solid rgba(255,255,255,0.3); }
+
+    /* Kontrol bawah */
+    #controls { position:absolute; bottom:1rem; left:0; right:0; display:flex; justify-content:center; gap:1rem;
+  padding:0 1rem; z-index:12; }
+    #reloadBtn, #shootBtn { width:70px; height:70px; border-radius:50%; border:none; color:#fff; font-size:1.2rem;
+  cursor:pointer; box-shadow:0 0 12px rgba(0,0,0,0.6); display:flex; flex-direction:column; align-items:center;
+  justify-content:center; }
+    #reloadBtn { background:#6b7280; }
+    #shootBtn { background:#dc2626; box-shadow:0 0 16px #dc2626; }
+    #reloadBtn:active, #shootBtn:active { transform:scale(0.9); }
+    #reloadBtn.disabled, #shootBtn.disabled { opacity:0.5; pointer-events:none; }
+
+    #reloadTip { position:absolute; bottom:1.2rem; left:50%; transform:translateX(-50%); background:rgba(0,0,0,0.5);
+  color:#fff; padding:0.2rem 0.5rem; border-radius:4px; font-size:0.7rem; z-index:11; display:none; }
+
+    /* Layar overlay */
+    .screen { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center;
+  justify-content:center; background:rgba(0,0,0,0.85); z-index:40; text-align:center; padding:1rem; }
+    .hidden { display:none !important; }
+    h1 { font-size:1.5rem; margin-bottom:0.4rem; color:#22c55e; }
+    .stat { margin:0.25rem 0; font-size:0.9rem; color:#ddd; }
+    .btn { padding:0.8rem 1.4rem; font-size:1rem; margin-top:1rem; background:#22c55e; border:none; color:#fff;
+  border-radius:8px; cursor:pointer; box-shadow:0 0 14px #22c55e; }
+    .btn.secondary { background:#ef4444; box-shadow:0 0 14px #ef4444; }
+    .btn:active { transform:scale(0.95); }
+
+    .weapon-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:0.7rem; width:90%; max-width:400px;
+  margin:0.8rem 0; }
+    .weapon-card { border:2px solid #fff; border-radius:8px; padding:0.7rem; background:rgba(255,255,255,0.05);
+  cursor:pointer; }
+    .weapon-card.selected { border-color:#22c55e; background:rgba(34,197,94,0.15); }
+    .weapon-card .w-name { font-weight:bold; margin-bottom:0.15rem; }
+    .weapon-card .w-desc { font-size:0.75rem; opacity:0.85; }
+
+    #helpOverlay .stat { font-size:0.85rem; line-height:1.4; margin:0.6rem 0; }
+  </style>
+  </head>
+  <body>
+
+  <div id="stage">
+    <!-- Kamera AR -->
+    <video id="cam" autoplay playsinline muted></video>
+    <div id="cam-msg">
+      <div style="font-size:1.1rem; margin-bottom:0.5rem;">📷 Kamera Tidak Aktif</div>
+      <div style="font-size:0.85rem; color:#ccc; margin-bottom:0.8rem;">Izinkan akses kamera agar dunia nyata tampil
+  sebagai background AR.</div>
+      <button id="retryCam" class="btn">Coba Lagi</button>
+    </div>
+
+    <canvas id="game"></canvas>
+    <div id="crosshair"></div>
+    <div id="warning">⚠️ JANGAN TEMBAK OBJEK HIDUP!</div>
+
+    <!-- HUD -->
+    <div id="hud">
+      <div id="stageUI">STAGE 1 - SEMUT</div>
+      <div id="scoreUI">Musuh: 0/20</div>
+      <div id="weaponUI">Pistol: 12/12</div>
+    </div>
+
+    <!-- Kontrol sentuh -->
+    <div id="controls">
+      <button id="reloadBtn">🔄<div style="font-size:0.55rem; margin-top:2px;">Reload</div></button>
+      <button id="shootBtn">🔫<div style="font-size:0.55rem; margin-top:2px;">Tembak</div></button>
+    </div>
+    <div id="reloadTip">Pengisian ulang magazin...</div>
+
+    <!-- Dashboard -->
+    <div id="dashboard" class="screen">
+      <h1>AR EXTERMINATOR</h1>
+      <div class="stat">Stage 1: Berantas Semut</div>
+      <div class="weapon-grid" id="weaponGrid"></div>
+      <div class="stat" style="font-size:0.75rem; color:#aaa; margin-top:0.5rem;">Pilih senjata, lalu mulai.</div>
+      <button id="startBtn" class="btn secondary">MULAI STAGE 1</button>
+    </div>
+
+    <!-- Petunjuk singkat -->
+    <div id="helpOverlay" class="screen hidden">
+      <h1>CARA MAIN</h1>
+      <div class="stat">1. Arahkan crosshair ke semut coklat</div>
+      <div class="stat">2. Tekan 🔫 Tembak atau tap layar</div>
+      <div class="stat">3. Jika peluru habis, tekan 🔄 Reload</div>
+      <div class="stat">4. Jangan arahkan ke orang / hewan asli</div>
+      <button id="helpStart" class="btn">MULAI</button>
+    </div>
+
+    <!-- Stage Clear -->
+    <div id="stageClear" class="screen hidden">
+      <h1>STAGE BERSIH ✅</h1>
+      <div class="stat" id="finalScore">Skor: 0</div>
+      <button class="btn" onclick="location.reload()">MAIN LAGI</button>
+    </div>
+  </div>
+
+  <script>
+  const TARGET_KILL = 20;
+  const CANVAS_MAX = 800;
+
+  const WEAPONS = {
+    pistol:  { name:'Pistol',  max:12, rate:500,  desc:'Cepat • 12 peluru' },
+    rifle:   { name:'Senapan', max:30, rate:180,  desc:'Sangat Cepat • 30 peluru' },
+    knife:   { name:'Pisau',   max:999,rate:700,  desc:'Tidak perlu peluru' },
+    grenade: { name:'Granat',  max:3,  rate:1200, desc:'Area Besar • 3 granat' }
+  };
+
+  const state = {
+    screen:'DASHBOARD',
+    weapon:'pistol',
+    ammo:{ pistol:12, rifle:30, knife:999, grenade:3 },
+    kills:0,
+    target:TARGET_KILL,
+    safetyLocked:false,
+    reloading:false,
+    lastShot:0,
+    ready:false
+  };
+
+  const cam=document.getElementById('cam');
+  const canvas=document.getElementById('game');
+  const ctx=canvas.getContext('2d',{alpha:false});
+  const crosshair=document.getElementById('crosshair');
+  const warning=document.getElementById('warning');
+  const camMsg=document.getElementById('cam-msg');
+  const reloadTip=document.getElementById('reloadTip');
+
+  let vw=800, vh=600;
+  let ants=[];
+  let flashes=[];
+  let raf;
+
+  /* ===== KAMERA ===== */
+  async function initCamera(){
+    camMsg.style.display='flex';
+    try{
+      const stream=await navigator.mediaDevices.getUserMedia({
+        video:{ facingMode:'environment', width:{ideal:1280}, height:{ideal:720} },
+        audio:false
+      });
+      cam.srcObject=stream;
+      await new Promise(r=> cam.onloadedmetadata=r);
+      camMsg.style.display='none';
+      resizeCanvas();
+      state.ready=true;
+    }catch(err){
+      console.error(err);
+      camMsg.style.display='flex';
+      state.ready=false;
+    }
+  }
+
+  function resizeCanvas(){
+    let w=cam.videoWidth||800;
+    let h=cam.videoHeight||600;
+    const scale=Math.min(1, CANVAS_MAX/Math.max(w,h));
+    w=Math.round(w*scale); h=Math.round(h*scale);
+    canvas.width=w; canvas.height=h;
+    vw=w; vh=h;
+  }
+
+  /* ===== MUSUH (SEMUT) ===== */
+  class Ant{
+    constructor(){ this.reset(); }
+    reset(){
+      this.x=Math.random()*vw; this.y=Math.random()*vh;
+      this.vx=(Math.random()-0.5)*1.6; this.vy=(Math.random()-0.5)*1.6;
+      this.size=24*(0.7+Math.random()*0.6);
+      this.alive=true; this.hp=1;
+    }
+    update(){
+      if(!this.alive) return;
+      this.x+=this.vx; this.y+=this.vy;
+      if(this.x<=0||this.x>=vw) this.vx*=-1;
+      if(this.y<=0||this.y>=vh) this.vy*=-1;
+    }
+    draw(){
+      if(!this.alive) return;
+      ctx.fillStyle='#8B4513';
+      ctx.beginPath(); ctx.arc(this.x,this.y,this.size/2,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle='#5D2E0F'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(this.x-this.size/2,this.y); ctx.lineTo(this.x+this.size/2,this.y); ctx.stroke();
+    }
+  }
+
+  function spawnAnts(n){
+    ants=[];
+    for(let i=0;i<n;i++) ants.push(new Ant());
+  }
+
+  /* ===== SENJATA & UI ===== */
+  function renderWeapons(){
+    const grid=document.getElementById('weaponGrid');
+    grid.innerHTML='';
+    Object.entries(WEAPONS).forEach(([key,w])=>{
+      const div=document.createElement('div');
+      div.className='weapon-card'+(key===state.weapon?' selected':'');
+      div.id='wc_'+key;
+      div.innerHTML=`<div class="w-name">${w.name}</div><div class="w-desc">${w.desc}</div>`;
+      div.onclick=()=>setWeapon(key);
+      grid.appendChild(div);
+    });
+  }
+
+  function setWeapon(key){
+    state.weapon=key;
+    document.querySelectorAll('.weapon-card').forEach(el=> el.classList.toggle('selected', el.id==='wc_'+key));
+    updateHUD();
+  }
+
+  function updateHUD(){
+    document.getElementById('scoreUI').textContent=`Musuh: ${state.kills}/${state.target}`;
+    const w=WEAPONS[state.weapon];
+    const a=state.ammo[state.weapon];
+    document.getElementById('weaponUI').textContent=`${w.name}: ${a===999?'∞':a}/${w.max}`;
+  }
+
+  function updateCrosshair(){
+    crosshair.style.borderColor = state.safetyLocked?'#ff3333':'#00ff00';
+    crosshair.style.boxShadow = state.safetyLocked?'0 0 14px #ff0000':'0 0 10px #00ff00';
+  }
+
+  /* ===== TEMBAK & RELOAD ===== */
+  function shoot(){
+    if(state.screen!=='PLAYING') return;
+    if(state.reloading) return;
+    if(state.safetyLocked){
+      warning.style.display='block';
+      setTimeout(()=>{ warning.style.display='none'; },900);
+      return;
+    }
+    const w=WEAPONS[state.weapon];
+    const now=performance.now();
+    if(now-state.lastShot<w.rate) return;
+    if(state.ammo[state.weapon]<=0 && state.weapon!=='knife') return;
+
+    state.lastShot=now;
+    if(state.weapon!=='knife') state.ammo[state.weapon]--;
+
+    const cx=vw/2, cy=vh/2;
+    let hit=false;
+    for(let i=ants.length-1;i>=0;i--){
+      const a=ants[i];
+      if(!a.alive) continue;
+      const dx=a.x-cx, dy=a.y-cy;
+      if(Math.hypot(dx,dy)<a.size/2+24){
+        a.hp-=1;
+        if(a.hp<=0){ a.alive=false; state.kills++; hit=true; }
+      }
+    }
+    if(hit) addFlash(cx,cy);
+    updateHUD();
+    checkClear();
+  }
+
+  function reload(){
+    if(state.reloading) return;
+    const w=WEAPONS[state.weapon];
+    if(state.ammo[state.weapon]>=w.max) return;
+    state.reloading=true;
+    reloadTip.style.display='block';
+    document.getElementById('reloadBtn').classList.add('disabled');
+    document.getElementById('shootBtn').classList.add('disabled');
+    setTimeout(()=>{
+      state.reloading=false;
+      state.ammo[state.weapon]=w.max;
+      reloadTip.style.display='none';
+      document.getElementById('reloadBtn').classList.remove('disabled');
+      document.getElementById('shootBtn').classList.remove('disabled');
+      updateHUD();
+    }, 1500);
+  }
+
+  function addFlash(x,y){
+    flashes.push({x,y,t:0,life:8});
+  }
+  function drawFlashes(){
+    for(let i=flashes.length-1;i>=0;i--){
+      const f=flashes[i]; f.t++;
+      const a=1-f.t/f.life;
+      if(a<=0){ flashes.splice(i,1); continue; }
+      ctx.save(); ctx.globalAlpha=a; ctx.fillStyle='#fff';
+      ctx.beginPath(); ctx.arc(f.x,f.y,16+Math.random()*10,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function checkClear(){
+    if(state.kills>=state.target){
+      state.screen='CLEAR';
+      cancelAnimationFrame(raf);
+      document.getElementById('stageClear').classList.remove('hidden');
+      document.getElementById('finalScore').textContent='Skor: '+state.kills;
+    }
+  }
+
+  /* ===== LOOP & SIMULASI KEAMANAN ===== */
+  function simulateSafety(){
+    // Simulasi deteksi manusia asli (nanti ganti dengan AI deteksi wajah asli)
+    if(Math.random()<0.012){
+      state.safetyLocked=!state.safetyLocked;
+      warning.style.display = state.safetyLocked?'block':'none';
+      updateCrosshair();
+    }
+  }
+
+  function loop(){
+    if(state.screen!=='PLAYING') return;
+    simulateSafety();
+    ctx.clearRect(0,0,vw,vh);
+    ants.forEach(a=>{ a.update(); a.draw(); });
+    drawFlashes();
+    raf=requestAnimationFrame(loop);
+  }
+
+  function startPlay(){
+    document.getElementById('dashboard').classList.add('hidden');
+    document.getElementById('helpOverlay').classList.add('hidden');
+    spawnAnts(TARGET_KILL);
+    state.screen='PLAYING';
+    state.kills=0;
+    state.ammo={ pistol:12, rifle:30, knife:999, grenade:3 };
+    state.safetyLocked=false;
+    state.reloading=false;
+    warning.style.display='none';
+    updateHUD();
+    updateCrosshair();
+    loop();
+  }
+
+  /* ===== EVENT ===== */
+  document.getElementById('retryCam').addEventListener('click', initCamera);
+  document.getElementById('startBtn').addEventListener('click', async()=>{
+    await initCamera();
+    if(!state.ready) return;
+    document.getElementById('dashboard').classList.add('hidden');
+    document.getElementById('helpOverlay').classList.remove('hidden');
+  });
+  document.getElementById('helpStart').addEventListener('click', startPlay);
+  document.getElementById('shootBtn').addEventListener('click', shoot);
+  document.getElementById('reloadBtn').addEventListener('click', reload);
+  canvas.addEventListener('pointerdown', shoot); // tap layar juga tembak
+
+  renderWeapons();
+  setWeapon('pistol');
+  </script>
+  </body>
+  </html>
