@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Uji Deteksi Lawan</title>
+<style>
+  body{margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden;touch-action:none}
+  video,canvas{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover}
+  #info{position:fixed;top:0;left:0;right:0;padding:.7rem;background:#000a;text-align:center}
+  #bar{position:fixed;bottom:1.5rem;left:0;right:0;display:flex;justify-content:center;gap:.8rem}
+  button{padding:1rem 1.2rem;border:0;border-radius:10px;font-size:1rem;color:#fff;background:#2563eb}
+  #shoot{background:#dc2626}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="view"></canvas>
+<div id="info">Tekan MULAI</div>
+<div id="bar">
+  <button id="go">▶ MULAI</button>
+  <button id="lock">👕 Ingat baju</button>
+  <button id="shoot">🔫 Tembak</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const cam=$('cam'), view=$('view'), ctx=view.getContext('2d');
+const crop=document.createElement('canvas'); crop.width=crop.height=32;
+const cc=crop.getContext('2d',{willReadFrequently:true});
+let model, target=null, people=[], hp=100, msg='', msgUntil=0;
+
+const say=t=>{msg=t; msgUntil=performance.now()+1500;};
+
+// sidik warna baju: 12 kelompok warna + hitam, abu-abu, putih
+function signature([x,y,w,h]){
+  cc.drawImage(cam, x+w*.3, y+h*.22, w*.4, h*.3, 0,0,32,32);
+  const d=cc.getImageData(0,0,32,32).data, hist=new Array(15).fill(0);
+  for(let i=0;i<d.length;i+=4){
+    const r=d[i],g=d[i+1],b=d[i+2], max=Math.max(r,g,b), delta=max-Math.min(r,g,b);
+    let bin;
+    if(max<50) bin=12;
+    else if(delta/max<.22) bin=max>180?14:13;
+    else {
+      const hue=max===r?((g-b)/delta+6)%6 : max===g?(b-r)/delta+2 : (r-g)/delta+4;
+      bin=Math.floor(hue*2)%12;
+    }
+    hist[bin]+=1/1024;
+  }
+  return hist;
+}
+const similar=(a,b)=>a.reduce((s,v,i)=>s+Math.min(v,b[i]),0);
+
+// posisi video di layar (object-fit: cover)
+function mapping(){
+  const W=view.width=innerWidth, H=view.height=innerHeight;
+  const s=Math.max(W/cam.videoWidth, H/cam.videoHeight);
+  return {W,H,s,ox:(W-cam.videoWidth*s)/2,oy:(H-cam.videoHeight*s)/2};
+}
+const aimed=()=>{
+  const m=mapping(), vx=(m.W/2-m.ox)/m.s, vy=(m.H/2-m.oy)/m.s;
+  return people.find(p=>{const [x,y,w,h]=p.bbox; return vx>x+w*.15&&vx<x+w*.85&&vy>y&&vy<y+h;});
+};
+
+// lingkaran bidik: besar saat mencari, mengecil dan menempel saat mengunci
+const aim={x:innerWidth/2,y:innerHeight/2,r:110};
+let locked=null, lastSeen=0;
+
+async function detect(){
+  try{
+    const found=await model.detect(cam);
+    people=found.filter(o=>o.class==='person'&&o.score>.5)
+      .map(o=>({bbox:o.bbox, match:target?similar(target,signature(o.bbox)):1}));
+    const m=mapping(), cx=m.W/2, cy=m.H/2;
+    let best=null, bestD=Infinity;
+    for(const p of people){
+      if(p.match<=.6) continue;                          // baju tidak cocok
+      const [x,y,w,h]=p.bbox;
+      const l=m.ox+x*m.s, t=m.oy+y*m.s, pw=w*m.s, ph=h*m.s;
+      const tx=l+pw/2, ty=t+ph*.35;                      // titik dada
+      // mulai mengunci jika tubuh masuk lingkaran; setelah terkunci boleh lebih jauh
+      const dx=Math.max(l-cx,0,cx-l-pw), dy=Math.max(t-cy,0,cy-t-ph);
+      const d=Math.hypot(dx,dy);
+      if(d<(locked?180:110)&&d<bestD){ bestD=d; best={x:tx,y:ty}; }
+    }
+    if(best){
+      if(!locked&&navigator.vibrate) navigator.vibrate(30);
+      locked=best; lastSeen=performance.now();
+    }
+  }catch(e){ console.warn(e); }
+  setTimeout(detect,30);
+}
+
+function draw(){
+  const m=mapping(), now=performance.now();
+  if(now-lastSeen>700) locked=null;                      // target hilang
+  const goal=locked||{x:m.W/2,y:m.H/2};
+  aim.x+=(goal.x-aim.x)*.25; aim.y+=(goal.y-aim.y)*.25;
+  aim.r+=((locked?32:110)-aim.r)*.2;
+  ctx.strokeStyle=locked?'#f33':'#0f0'; ctx.lineWidth=locked?4:2;
+  ctx.beginPath(); ctx.arc(aim.x,aim.y,aim.r,0,7); ctx.stroke();
+  for(let i=0;i<4;i++){
+    const a=i*Math.PI/2+(locked?0:now/900);
+    ctx.beginPath();
+    ctx.moveTo(aim.x+Math.cos(a)*(aim.r-10),aim.y+Math.sin(a)*(aim.r-10));
+    ctx.lineTo(aim.x+Math.cos(a)*(aim.r+12),aim.y+Math.sin(a)*(aim.r+12));
+    ctx.stroke();
+  }
+  if(locked){ ctx.fillStyle='#f33'; ctx.font='bold 16px system-ui'; ctx.textAlign='center'; ctx.fillText('TERKUNCI',aim.x,aim.y-aim.r-18); }
+  $('info').textContent=now<msgUntil?msg:
+    `${locked?'Target terkunci':'Mencari musuh...'} | HP lawan: ${hp}${target?' | filter baju aktif':''}`;
+  requestAnimationFrame(draw);
+}
+
+$('go').onclick=async()=>{
+  $('go').remove();
+  try{
+    $('info').textContent='Membuka kamera...';
+    cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:640}},audio:false});
+    await cam.play();
+    $('info').textContent='Memuat model deteksi (butuh internet)...';
+    model=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    detect(); draw();
+  }catch(e){ $('info').textContent='Gagal: '+e.message; }
+};
+// opsional: hanya kunci orang dengan baju yang sama seperti yang direkam
+$('lock').onclick=()=>{
+  if(target){ target=null; return say('Filter baju dimatikan'); }
+  const p=model&&aimed();
+  if(!p) return say('Arahkan tengah layar ke badan lawan');
+  target=signature(p.bbox); hp=100; say('Baju lawan diingat ✅');
+};
+$('shoot').onclick=()=>{
+  if(!model) return;
+  if(!locked) return say('Meleset');
+  hp=Math.max(0,hp-10); if(navigator.vibrate) navigator.vibrate(80);
+  say(hp?'KENA! -10':'LAWAN KALAH 🏆');
+};
+</script>
+</body>
+</html>
