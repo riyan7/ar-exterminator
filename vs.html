@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Uji Deteksi Lawan</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden;touch-action:none}
+  video,canvas{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover;transform-origin:center center;transition:transform .18s ease-out}
+  #info{position:fixed;top:0;left:0;right:0;padding:.7rem;background:#000b;text-align:center;font-size:.9rem;z-index:2}
+  #bar{position:fixed;bottom:1.5rem;left:0;right:0;display:flex;justify-content:center;gap:.8rem;z-index:2}
+  button:disabled{opacity:.35}
+  button{padding:1rem 1.2rem;border:0;border-radius:10px;font-size:1rem;color:#fff;background:#2563eb}
+  #shoot{background:#dc2626}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="view"></canvas>
+<div id="info">Tekan MULAI</div>
+<div id="bar">
+  <button id="go">▶ MULAI</button>
+  <button id="scope" disabled>🔭 1x</button>
+  <button id="shoot" disabled>🔫 Tembak</button>
+</div>
+<script type="module">
+const $=id=>document.getElementById(id);
+const cam=$('cam'), view=$('view'), ctx=view.getContext('2d');
+const small=document.createElement('canvas'), sc=small.getContext('2d',{willReadFrequently:true});
+const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODELS='https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/';
+
+let model=null, engine='CPU', cost=0, locked=null, candidate=null, rawCount=0;
+let hp=100, msg='', msgUntil=0, lastStamp=0, zoom=1, busy=false;
+const aim={x:innerWidth/2,y:innerHeight/2,r:110};
+const info=t=>{$('info').textContent=t;};
+const say=t=>{msg=t; msgUntil=performance.now()+1200;};
+
+function mapping(){
+  const W=innerWidth, H=innerHeight;
+  const dpr=Math.min(window.devicePixelRatio||1, 2);
+  if(view.width!==Math.round(W*dpr)||view.height!==Math.round(H*dpr)){
+    view.width=Math.round(W*dpr);
+    view.height=Math.round(H*dpr);
+  }
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+
+  const vw=cam.videoWidth||1280, vh=cam.videoHeight||720;
+  const baseScale=Math.max(W/vw, H/vh);
+  const s=baseScale*zoom;
+  const ox=(W-vw*s)/2;
+  const oy=(H-vh*s)/2;
+  return {W,H,vw,vh,s,ox,oy};
+}
+
+function detect(){
+  if(!model || cam.readyState<2 || !cam.videoWidth){
+    setTimeout(detect, 80);
+    return;
+  }
+  if(busy){ setTimeout(detect, 30); return; }
+  busy=true;
+
+  const start=performance.now();
+  const zAtStart=zoom;
+
+  try{
+    const m=mapping();
+    // Crop area kamera yang benar-benar terlihat di layar setelah zoom
+    const visW=Math.min(m.vw, m.W/m.s);
+    const visH=Math.min(m.vh, m.H/m.s);
+    const cropX=(m.vw-visW)/2;
+    const cropY=(m.vh-visH)/2;
+
+    const maxDim=640;
+    const k=Math.min(1, maxDim/Math.max(visW,visH));
+    small.width=Math.max(64, Math.round(visW*k));
+    small.height=Math.max(64, Math.round(visH*k));
+    sc.drawImage(cam, cropX, cropY, visW, visH, 0, 0, small.width, small.height);
+
+    lastStamp=Math.max(lastStamp+1, Math.round(start));
+    const res=model.detectForVideo(small, lastStamp);
+    const found=res?.detections||[];
+    rawCount=found.length;
+
+    const cx=m.W/2, cy=m.H/2;
+    let best=null;
+    let bestScore=-1;
+
+    for(const o of found){
+      const q=o.boundingBox;
+      if(!q || !o.categories?.length) continue;
+      const score=o.categories[0].score;
+      const minScore=locked ? 0.32 : 0.42;
+      if(score<minScore) continue;
+
+      // Filter longgar agar posisi duduk/menunduk/dekat tetap lolos
+      if(q.height < small.height*0.08 || q.width < small.width*0.06) continue;
+      if(q.width > q.height*2.6) continue;
+
+      // Konversi bbox ke koordinat layar (karena small sudah di-crop sesuai zoom)
+      const scaleX=m.W/small.width;
+      const scaleY=m.H/small.height;
+      const l=q.originX*scaleX;
+      const t=q.originY*scaleY;
+      const pw=q.width*scaleX;
+      const ph=q.height*scaleY;
+
+      const tx=l+pw/2;
+      const ty=t+ph*0.35;
+      const distCenter=Math.hypot(tx-cx, ty-cy);
+
+      // Saat scope aktif, utamakan yang dekat garis bidik tengah; saat 1x, utamakan skor + kedekatan
+      const maxDist=zAtStart>1 ? Math.min(m.W,m.H)*0.32 : Math.hypot(m.W,m.H)*0.6;
+      if(distCenter>maxDist) continue;
+
+      const rank=score - (distCenter/Math.max(m.W,m.H))*0.35;
+      if(rank>bestScore){
+        bestScore=rank;
+        best={x:tx, y:ty, score, box:{l,t,pw,ph}};
+      }
+    }
+
+    if(zoom!==zAtStart){
+      best=null;
+    }
+
+    if(best){
+      const nearCand=candidate && Math.hypot(best.x-candidate.x, best.y-candidate.y) < Math.max(m.W,m.H)*0.25;
+      if(locked || nearCand || zAtStart>1){
+        if(!locked && navigator.vibrate) navigator.vibrate(30);
+        locked={...best, t:performance.now()};
+      }
+      candidate=best;
+    }else{
+      candidate=null;
+    }
+  }catch(e){
+    info('Deteksi error: '+e.message);
+  }finally{
+    busy=false;
+  }
+
+  const elapsed=performance.now()-start;
+  cost=cost*0.8 + elapsed*0.2;
+  setTimeout(detect, Math.max(25, cost*0.35));
+}
+
+function drawScopeOverlay(W, H, isLocked){
+  const R=Math.min(W,H)*0.44;
+  const cx=W/2, cy=H/2;
+
+  // Masking lingkaran bersih tanpa garis penghubung
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  ctx.arc(cx, cy, R, 0, Math.PI*2, true);
+  ctx.fillStyle='rgba(0,0,0,0.82)';
+  ctx.fill('evenodd');
+
+  // Ring luar scope
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI*2);
+  ctx.strokeStyle=isLocked ? '#ff3333' : '#00ff55';
+  ctx.lineWidth=2;
+  ctx.stroke();
+
+  // Crosshair scope
+  ctx.beginPath();
+  ctx.moveTo(cx-R, cy); ctx.lineTo(cx+R, cy);
+  ctx.moveTo(cx, cy-R); ctx.lineTo(cx, cy+R);
+  ctx.lineWidth=1.4;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function draw(){
+  const m=mapping(), now=performance.now();
+  if(locked && now-locked.t > 550+cost*2.5) locked=null;
+
+  let gx=m.W/2, gy=m.H/2;
+  if(locked && zoom===1){
+    gx=locked.x;
+    gy=locked.y;
+  }
+
+  aim.x+=(gx-aim.x)*0.35;
+  aim.y+=(gy-aim.y)*0.35;
+  aim.r+=((zoom>1?18:locked?34:110)-aim.r)*0.22;
+
+  ctx.clearRect(0,0,m.W,m.H);
+
+  // Bounding box halus saat terkunci (membantu verifikasi target)
+  if(locked && zoom===1 && locked.box){
+    const b=locked.box;
+    ctx.save();
+    ctx.strokeStyle='rgba(255,60,60,0.75)';
+    ctx.lineWidth=2;
+    ctx.strokeRect(b.l, b.t, b.pw, b.ph);
+    ctx.restore();
+  }
+
+  if(zoom>1){
+    drawScopeOverlay(m.W, m.H, Boolean(locked));
+  }
+
+  const color=locked ? '#ff3333' : '#00ff55';
+  ctx.save();
+  ctx.strokeStyle=color;
+  ctx.fillStyle=color;
+  ctx.lineWidth=locked ? 4 : 2;
+  ctx.beginPath();
+  ctx.arc(aim.x, aim.y, aim.r, 0, Math.PI*2);
+  ctx.stroke();
+
+  for(let i=0;i<4;i++){
+    const a=i*Math.PI/2 + (locked ? 0 : now/900);
+    const c=Math.cos(a), n=Math.sin(a);
+    ctx.beginPath();
+    ctx.moveTo(aim.x+c*(aim.r-10), aim.y+n*(aim.r-10));
+    ctx.lineTo(aim.x+c*(aim.r+12), aim.y+n*(aim.r+12));
+    ctx.stroke();
+  }
+
+  if(locked){
+    ctx.font='bold 15px system-ui';
+    ctx.textAlign='center';
+    const pct=Math.round((locked.score||0)*100);
+    ctx.fillText(`TERKUNCI (${pct}%)`, aim.x, Math.max(46, aim.y-aim.r-16));
+  }
+  ctx.restore();
+
+  const status=locked ? 'Target terkunci' : 'Mencari target...';
+  info(now<msgUntil ? msg : `${status} | HP:${hp} | det:${rawCount} | ${engine} ${Math.round(cost)}ms`);
+  requestAnimationFrame(draw);
+}
+
+let ObjectDetectorClass;
+async function loadModel(files){
+  for(const delegate of ['GPU', 'CPU']){
+    try{
+      const det=await ObjectDetectorClass.createFromOptions(files,{
+        baseOptions:{
+          modelAssetPath:MODELS+'int8/1/efficientdet_lite0.tflite',
+          delegate
+        },
+        runningMode:'VIDEO',
+        scoreThreshold:0.3,
+        maxResults:4,
+        categoryAllowlist:['person']
+      });
+      engine=delegate;
+      return det;
+    }catch(_){
+      // lanjut fallback ke CPU
+    }
+  }
+  throw new Error('Gagal memuat model di GPU maupun CPU');
+}
+
+$('go').onclick=async()=>{
+  $('go').style.display='none';
+  let step='membuka kamera';
+  try{
+    info('1/3 Membuka kamera...');
+    cam.srcObject=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}},
+      audio:false
+    });
+    await cam.play();
+
+    step='memuat pustaka';
+    info('2/3 Memuat pustaka deteksi...');
+    const lib=await import(LIB+'/vision_bundle.mjs');
+    ObjectDetectorClass=lib.ObjectDetector;
+    const files=await lib.FilesetResolver.forVisionTasks(LIB+'/wasm');
+
+    step='memuat model';
+    info('3/3 Memuat model...');
+    model=await loadModel(files);
+
+    $('shoot').disabled=$('scope').disabled=false;
+    mapping();
+    detect();
+    draw();
+  }catch(e){
+    info(`Gagal saat ${step}: ${e.message}`);
+    $('go').style.display='';
+  }
+};
+
+$('scope').onclick=()=>{
+  zoom=zoom===1 ? 2 : zoom===2 ? 4 : 1;
+  cam.style.transform=`scale(${zoom})`;
+  $('scope').textContent=`🔭 ${zoom}x`;
+  locked=candidate=null;
+};
+
+$('shoot').onpointerdown=()=>{
+  if(!locked) return say('Meleset');
+  hp=Math.max(0, hp-10);
+  if(navigator.vibrate) navigator.vibrate(80);
+  say(hp ? 'KENA! -10' : 'TARGET KALAH 🏆');
+  if(!hp) setTimeout(()=>hp=100, 1500);
+};
+</script>
+</body>
+</html>
