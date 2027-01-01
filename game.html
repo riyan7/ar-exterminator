@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <title>AR Exterminator</title>
 <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
@@ -54,6 +57,13 @@ nav button.on{color:#fff;border-color:#ffc62b}
   h1 br{display:none}
   #list{display:grid;grid-template-columns:1fr 1fr;column-gap:.6rem}
 }
+#players{position:fixed;top:calc(3.2rem + env(safe-area-inset-top,0px));left:.5rem;right:.5rem;display:flex;justify-content:space-between;z-index:2;pointer-events:none}
+.chip{display:flex;align-items:center;gap:.4rem;background:#07131cbb;border-radius:30px;padding:3px .8rem 3px 3px;font-size:.75rem}
+.ava{width:44px;height:44px;border-radius:50%;object-fit:cover;border:2px solid #ffc62b;background:#24506b}
+.big{display:block;width:110px;height:110px;margin:.5rem auto}
+.field{display:block;width:100%;padding:.8rem;margin-bottom:.6rem;border-radius:6px;border:1px solid #24506b;background:#0d2231;color:#fff;font:inherit;text-align:center;user-select:text}
+nav button{font-size:.78rem;padding:.8rem .2rem}
+.wrap>header .ava{margin-right:.5rem}
 </style>
 </head>
 <body>
@@ -63,6 +73,7 @@ nav button.on{color:#fff;border-color:#ffc62b}
 <div id="controls" class="hidden">
   <button id="switchBtn">🔁</button><button id="reloadBtn">🔄</button><button id="shootBtn">🎯</button>
 </div>
+<div id="players" class="hidden"></div>
 <div id="menu"></div>
 
 <script>
@@ -91,7 +102,7 @@ const UPGRADES={
 };
 
 /* ===== SIMPANAN ===== */
-let save={points:0,unlocked:0,owned:['pistol'],up:{dmg:0,mag:0,fast:0}};
+let save={name:'Pemain',photo:'',points:0,unlocked:0,owned:['pistol'],up:{dmg:0,mag:0,fast:0}};
 try{ Object.assign(save,JSON.parse(localStorage.getItem('arx'))||{}); }catch(e){}
 const persist=()=>{ try{localStorage.setItem('arx',JSON.stringify(save));}catch(e){} };
 
@@ -160,19 +171,129 @@ function readView(){
   return {r:x.map((v,i)=>v*Math.cos(t)-y[i]*Math.sin(t)),u:x.map((v,i)=>v*Math.sin(t)+y[i]*Math.cos(t)),f};
 }
 function project(e){
-  const d=[Math.sin(e.az)*Math.cos(e.el),Math.cos(e.az)*Math.cos(e.el),Math.sin(e.el)];
+  const az=e.az+head, d=[Math.sin(az)*Math.cos(e.el),Math.cos(az)*Math.cos(e.el),Math.sin(e.el)];
   const dot=v=>v[0]*d[0]+v[1]*d[1]+v[2]*d[2];
   const x=dot(view.r),y=dot(view.u),z=dot(view.f);
   return {x:W/2+focal*x/z,y:H/2-focal*y/z,front:z>.2,dx:x,dy:y,z};
 }
 
 /* ===== STATE ===== */
+let tab='stage';
 let weapon='pistol', level=0, S, enemies=[], ammo={}, kills=0, playing=false, spawned=false;
 let endAt=0,lastShot=0,shotT=-9999,reloadEnd=0,reloadDur=1,nextCry=0,fx=[];
 const magOf=k=>Math.round(WEAPONS[k].mag*(1+.25*save.up.mag));
 
+/* ===== LAYAR PENUH (browser hanya mengizinkan setelah disentuh) ===== */
+addEventListener('click',e=>{
+  if(e.target.closest('input,label')||document.fullscreenElement||document.webkitFullscreenElement) return;
+  const d=document.documentElement, f=d.requestFullscreen||d.webkitRequestFullscreen;
+  if(f) try{ const r=f.call(d,{navigationUI:'hide'}); if(r) r.catch(()=>{}); }catch(err){}
+});
+
+/* ===== PROFIL ===== */
+const NOPHOTO='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" fill="#a9c1d1"><circle cx="5" cy="4" r="2"/><path d="M1 10q4-6 8 0"/></svg>');
+const esc=t=>String(t).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const safePhoto=p=>typeof p==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+\/=]+$/.test(p)?p:'';
+function avatar(p,cls='ava'){const i=new Image();i.className=cls;i.src=p.photo||NOPHOTO;return i;}
+function setPhoto(file){
+  if(!file) return;
+  const img=new Image();
+  img.onload=()=>{
+    const c=document.createElement('canvas'); c.width=c.height=128;
+    const m=Math.min(img.width,img.height);
+    c.getContext('2d').drawImage(img,(img.width-m)/2,(img.height-m)/2,m,m,0,0,128,128);
+    save.photo=c.toDataURL('image/jpeg',.8); persist(); hello(); URL.revokeObjectURL(img.src); showMenu();
+  };
+  img.src=URL.createObjectURL(file);
+}
+
+/* ===== 2 PEMAIN (PeerJS, pembuat room = host) ===== */
+let net={peer:null,conn:null,host:false,code:'',mate:null}, duo=false, me=0, head=0, lastSend=0, run=0;
+let score=[{k:0,p:0},{k:0,p:0}];
+const invited=(new URLSearchParams(location.search).get('room')||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+if(invited) tab='duo';
+const online=()=>!!(net.conn&&net.conn.open);
+const send=o=>{if(online()) net.conn.send(o);};
+const hello=()=>send({t:'hello',name:save.name,photo:save.photo});
+function leave(msg){
+  const p=net.peer; net={peer:null,conn:null,host:false,code:'',mate:null};
+  if(p) p.destroy();
+  showMenu(msg);
+}
+function newPeer(id){
+  if(!window.Peer){ showMenu('Layanan online gagal dimuat, cek internet'); return null; }
+  const p=id?new Peer(id):new Peer();
+  p.on('error',e=>{ if(net.peer===p) leave('Koneksi gagal: '+e.type); });
+  return net.peer=p;
+}
+function bind(c){
+  net.conn=c;
+  c.on('open',()=>{hello(); if(!playing) showMenu();});
+  c.on('data',onData);
+  c.on('close',()=>{ if(net.conn===c) leave('Teman terputus'); });
+}
+function createRoom(){
+  const code=Math.random().toString(36).slice(2,7).toUpperCase(), p=newPeer('arx7-'+code);
+  if(!p) return;
+  net.host=true; net.code=code;
+  p.on('connection',c=>{ if(net.conn) c.on('open',()=>c.close()); else bind(c); });
+  showMenu();
+}
+async function joinRoom(code){
+  code=code.toUpperCase().trim();
+  if(!code||!await prepare()) return;
+  const p=newPeer(); if(!p) return;
+  net.code=code;
+  p.on('open',()=>bind(p.connect('arx7-'+code,{reliable:true})));
+  showMenu('Menghubungkan...');
+}
+async function invite(){
+  const url=location.origin+location.pathname+'?room='+net.code;
+  try{
+    if(navigator.share) await navigator.share({title:'AR Exterminator',text:'Ayo main bareng! Kode: '+net.code,url});
+    else { await navigator.clipboard.writeText(url); showMenu('Link undangan disalin'); }
+  }catch(e){ if(e.name!=='AbortError') showMenu('Bagikan kode: '+net.code); }
+}
+function applyScore(sc){
+  const gain=sc[me].p-score[me].p;
+  if(gain>0){save.points+=gain; persist();}
+  score=sc; kills=sc[0].k+sc[1].k;
+}
+function onData(d){
+  if(d.t==='hello'){ net.mate={name:String(d.name).slice(0,14),photo:safePhoto(d.photo)}; if(playing) chips(); else showMenu(); }
+  else if(d.t==='start'&&!net.host) start(d.level);
+  else if(d.t==='hit'&&net.host&&playing) d.ids.forEach(i=>enemies[i]&&applyHit(enemies[i],d.dmg,1));
+  else if(d.t==='st'&&!net.host){
+    d.e.forEach(([az,el,va,ve,size,hp,dead],i)=>{
+      const e=enemies[i]||(enemies[i]={dead:0,hurt:0});
+      Object.assign(e,{az,el,va,ve,size,hp});
+      if(dead&&!e.dead){ e.dead=performance.now(); if(playing) SFX.die(S.pitch); }
+    });
+    applyScore(d.score); endAt=performance.now()+d.left*1000;
+  } else if(d.t==='end'&&!net.host) finish(d);
+}
+function chips(){
+  const box=$('players'); box.innerHTML=''; box.classList.remove('hidden');
+  const list=[]; list[me]=save; if(duo) list[1-me]=net.mate||{name:'Teman'};
+  list.forEach((p,i)=>{
+    const c=document.createElement('div'), t=document.createElement('div');
+    c.className='chip'; t.innerHTML=`<b>${esc(p.name)}</b><div id="p${i}"></div>`;
+    c.append(avatar(p),t); box.appendChild(c);
+  });
+}
+function finish(d){
+  applyScore(d.score);
+  if(d.win){ save.points+=d.bonus; save.unlocked=Math.max(save.unlocked,Math.min(level+1,STAGES.length-1)); persist(); }
+  let msg=d.win?`✅ Stage ${level+1} bersih! Bonus ${d.bonus}`:'⏱ Waktu habis, coba lagi';
+  if(duo){
+    const mate=esc(net.mate?net.mate.name:'Teman'), a=score[me], b=score[1-me];
+    msg+=`<br>Kamu: ${a.p} poin (${a.k} kill)<br>${mate}: ${b.p} poin (${b.k} kill)<br>${a.p===b.p?'Seri!':'🏆 MVP: '+(a.p>b.p?'Kamu':mate)}`;
+  }
+  showMenu(msg);
+}
+
 /* ===== MENU & TOKO ===== */
-let tab='stage';
+
 function thumb(draw){
   const c=document.createElement('canvas'); c.width=c.height=128;
   const old=[ctx,S,W,H,weapon,shotT,reloadEnd];
@@ -197,13 +318,14 @@ function card(icon,html,tag,fn,on,off){
   $('list').appendChild(b);
 }
 function showMenu(message=''){
-  playing=false;
+  playing=false; run++;
+  $('players').classList.add('hidden');
   $('hud').classList.add('hidden'); $('controls').classList.add('hidden');
   const m=$('menu'), top=m.scrollTop; m.classList.remove('hidden');
   m.innerHTML=`<div class="wrap"><header><h1>AR<br>EXTERMINATOR</h1><div class="coin">⭐ ${save.points}</div></header>
     <p class="msg">${message}</p><nav></nav><div id="list"></div>
     <p class="note">Jangan arahkan kamera ke orang atau hewan asli.</p></div>`;
-  for(const [k,label] of [['stage','Misi'],['weapon','Senjata'],['up','Upgrade']]){
+  for(const [k,label] of [['stage','Misi'],['weapon','Senjata'],['up','Upgrade'],['duo','2 Pemain'],['me','Profil']]){
     const b=document.createElement('button');
     b.textContent=label; if(tab===k) b.className='on';
     b.onclick=()=>{tab=k;showMenu();};
@@ -212,7 +334,7 @@ function showMenu(message=''){
   if(tab==='stage') STAGES.forEach((st,i)=>{
     const lock=i>save.unlocked;
     card(enemyIcon(st),`<b>${i+1}. ${st.name}</b><small>${st.count} musuh, HP ${st.hp}, ${st.time} detik</small>${bar('Bahaya',(i+1)/STAGES.length)}`,
-      lock?'🔒':'MAIN ▶',()=>start(i),i===save.unlocked,lock);
+      lock?'🔒':'MAIN ▶',()=>{send({t:'start',level:i});start(i);},i===save.unlocked,lock||(online()&&!net.host));
   });
   if(tab==='weapon') for(const [k,w] of Object.entries(WEAPONS)){
     const own=save.owned.includes(k);
@@ -227,10 +349,37 @@ function showMenu(message=''){
     card(null,`<b>${u.name}</b><small>Level ${n} dari ${u.max}</small>${bar('Level',n/u.max)}`,
       n<u.max?'⭐ '+price:'MAKS',()=>{save.points-=price;save.up[k]++;persist();showMenu();},false,n>=u.max||save.points<price);
   }
+  m.querySelector('header').insertBefore(avatar(save),m.querySelector('.coin'));
+  const list=$('list');
+  const btn=(text,fn,cls='item')=>{const b=document.createElement('button');b.className=cls;b.textContent=text;b.onclick=fn;list.appendChild(b);};
+  const input=(value,hint)=>{const i=document.createElement('input');i.className='field';i.value=value;i.placeholder=hint;list.appendChild(i);return i;};
+  if(tab==='duo'){
+    if(!net.peer){
+      btn('➕ Buat room (jadi host)',createRoom);
+      const i=input(invited,'Kode room dari teman'); i.maxLength=5;
+      btn('🔗 Gabung room',()=>joinRoom(i.value));
+    } else {
+      list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b></p>`;
+      card(avatar(save),`<b>${esc(save.name)}</b><small>Kamu</small>`,net.host?'HOST':'TAMU',null,true);
+      const mate=net.mate;
+      card(avatar(mate||{}),`<b>${mate?esc(mate.name):'Menunggu teman...'}</b>`,online()?'SIAP':'...',null);
+      if(net.host){ btn('📨 Undang teman',invite); if(online()) btn('▶ Pilih stage',()=>{tab='stage';showMenu();}); }
+      else btn('Menunggu host memilih stage',null);
+      btn('✖ Keluar room',()=>leave());
+    }
+  }
+  if(tab==='me'){
+    list.appendChild(avatar(save,'ava big'));
+    const n=input(save.name,'Nama kamu'); n.maxLength=14;
+    n.onchange=()=>{save.name=n.value.trim()||'Pemain';persist();hello();};
+    const l=document.createElement('label'); l.className='field'; l.textContent='📷 Pilih foto profil';
+    const f=document.createElement('input'); f.type='file'; f.accept='image/*'; f.hidden=true;
+    f.onchange=()=>setPhoto(f.files[0]); l.appendChild(f); list.appendChild(l);
+  }
   m.scrollTop=top;
 }
 
-async function start(i){
+async function prepare(){
   initAudio();
   if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){
     try{await DeviceOrientationEvent.requestPermission();}catch(e){}
@@ -239,23 +388,33 @@ async function start(i){
     try{
       cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
       await cam.play();
-    }catch(e){ cam.srcObject=null; return showMenu('Kamera gagal: '+e.name); }
+    }catch(e){ cam.srcObject=null; showMenu('Kamera gagal: '+e.name); return false; }
   }
-  level=i; S=STAGES[i]; kills=0; enemies=[]; fx=[]; spawned=false; reloadEnd=0; view=null;
+  return true;
+}
+async function start(i){
+  if(!await prepare()) return;
+  duo=online(); me=duo&&!net.host?1:0;
+  level=i; S={...STAGES[i]};
+  if(duo){ if(S.count===1) S.hp=Math.round(S.hp*1.5); else S.count=Math.ceil(S.count*1.5); }
+  score=[{k:0,p:0},{k:0,p:0}];
+  kills=0; enemies=[]; fx=[]; spawned=false; reloadEnd=0; view=null;
   for(const k in WEAPONS) ammo[k]=magOf(k);
   $('menu').classList.add('hidden'); $('hud').classList.remove('hidden'); $('controls').classList.remove('hidden');
+  chips();
   endAt=performance.now()+S.time*1000+600;
-  setTimeout(()=>{ playing=true; requestAnimationFrame(loop); },600);
+  const id=++run;
+  setTimeout(()=>{ if(id!==run) return; playing=true; requestAnimationFrame(loop); },600);
 }
 
 function spawn(){
-  const head=Math.atan2(view.f[0],view.f[1]);
+  head=Math.atan2(view.f[0],view.f[1]); spawned=true;   // posisi musuh relatif ke arah awal pemain
+  if(duo&&!net.host) return;                            // tamu menerima musuh dari host
   enemies=Array.from({length:S.count},(_,i)=>({
-    az:head+(Math.random()*2-1)*(i<3?25:100)*RAD, el:(Math.random()*45-28)*RAD,
+    az:(Math.random()*2-1)*(i<3?25:100)*RAD, el:(Math.random()*45-28)*RAD,
     va:(Math.random()<.5?-1:1)*(.001+Math.random()*.002)*S.speed, ve:(Math.random()-.5)*.003*S.speed,
     size:S.size*(.85+Math.random()*.3), hp:S.hp, dead:0, hurt:0
   }));
-  spawned=true;
 }
 
 /* ===== GAMBAR MUSUH ===== */
@@ -342,16 +501,26 @@ function shoot(){
   else { fx.push({t:now,boom:false}); damage(); }
 }
 function damage(){
-  const now=performance.now(), w=WEAPONS[weapon];
-  for(const e of enemies){
-    if(e.dead) continue;
+  const w=WEAPONS[weapon], dmg=w.dmg+save.up.dmg, ids=[];
+  for(let i=0;i<enemies.length;i++){
+    const e=enemies[i];
+    if(!e||e.dead) continue;
     const p=project(e);
     if(!p.front||Math.hypot(p.x-W/2,p.y-H/2)>e.size/2+18+w.area) continue;
-    e.hp-=w.dmg+save.up.dmg; e.hurt=now+90;
-    if(e.hp<=0){ e.dead=now; kills++; save.points+=S.points; persist(); SFX.die(S.pitch); }
-    else SFX.hit(S.pitch);
+    ids.push(i);
+    if(me===1){ e.hurt=performance.now()+90; SFX.hit(S.pitch); } else applyHit(e,dmg,0);
     if(!w.area) break;
   }
+  if(me===1&&ids.length) send({t:'hit',ids,dmg});
+}
+function applyHit(e,dmg,who){
+  if(e.dead) return;
+  const now=performance.now();
+  e.hp-=dmg; e.hurt=now+90;
+  if(e.hp>0) return SFX.hit(S.pitch);
+  e.dead=now; kills++; score[who].k++; score[who].p+=S.points;
+  if(who===me){save.points+=S.points; persist();}
+  SFX.die(S.pitch);
 }
 function reload(){
   const w=WEAPONS[weapon];
@@ -412,12 +581,19 @@ function loop(now){
   $('ammoUI').textContent=`${WEAPONS[weapon].name} ${ammo[weapon]===Infinity?'∞':ammo[weapon]}`;
   $('pointUI').textContent=`⭐ ${save.points}`;
 
-  if(kills>=S.count&&enemies.every(e=>now-e.dead>900)){
-    const bonus=left*5;
-    save.points+=bonus; save.unlocked=Math.max(save.unlocked,Math.min(level+1,STAGES.length-1)); persist();
-    return showMenu(level===STAGES.length-1?`🏆 Semua stage tamat! Bonus ${bonus}`:`✅ Stage ${level+1} bersih! Bonus waktu ${bonus}`);
+  score.forEach((sc,i)=>{ const el=$('p'+i); if(el) el.textContent=`${sc.p} poin, ${sc.k} kill`; });
+  if(me===0){
+    const win=kills>=S.count&&enemies.every(e=>now-e.dead>900);
+    const over=win||(!left&&kills<S.count);
+    if(duo&&(over||now-lastSend>100)){
+      lastSend=now;
+      send({t:'st',score,left,e:enemies.map(e=>[e.az,e.el,e.va,e.ve,e.size,e.hp,e.dead?1:0])});
+    }
+    if(over){
+      const end={t:'end',win,bonus:win?left*5:0,score};
+      send(end); return finish(end);
+    }
   }
-  if(!left&&kills<S.count) return showMenu('⏱ Waktu habis, coba lagi. Poin tetap tersimpan.');
   requestAnimationFrame(loop);
 }
 
