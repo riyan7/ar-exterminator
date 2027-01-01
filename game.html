@@ -239,7 +239,15 @@ function setPhoto(file){
 
 /* ===== 2 PEMAIN (PeerJS, pembuat room = host) ===== */
 const BROKER='wss://broker.emqx.io:8084/mqtt', MAX=5;
-const myId=Math.random().toString(36).slice(2,10);
+// ID dan room disimpan agar tetap ada setelah halaman dimuat ulang.
+// JANGAN ganti nama kunci 'arx', 'arxId', 'arxRoom' pada update berikutnya.
+const rand=()=>Math.random().toString(36).slice(2,10);
+const readStore=k=>{ try{return localStorage.getItem(k);}catch(e){return null;} };
+const writeStore=(k,v)=>{ try{ v===null?localStorage.removeItem(k):localStorage.setItem(k,v); }catch(e){} };
+const myId=readStore('arxId')||rand();
+writeStore('arxId',myId);
+let banned=[], approved=[], pending={}, kickAsk='', seq=0, outbox=Promise.resolve(), inbox=Promise.resolve();
+const saveRoom=()=>writeStore('arxRoom',JSON.stringify({code:net.code,host:net.host,key:net.key,banned,approved,time:Date.now()}));
 let net={client:null,host:false,code:'',players:[],ready:false,status:''};
 let roster=[], score={}, gameId=0, inGame=false, head=0, lastSend=0, run=0, seen={}, hostSeen=0, joinAt=0;
 const invited=(new URLSearchParams(location.search).get('room')||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
@@ -247,7 +255,26 @@ if(invited) tab='duo';
 const isGuest=()=>!!net.client&&!net.host;
 const profile=()=>({id:myId,name:save.name,photo:save.photo});
 const clean=p=>({id:String(p.id).replace(/[^a-z0-9]/g,'').slice(0,12),name:String(p.name).slice(0,14),photo:safePhoto(p.photo)});
-const pub=(to,o,q=1)=>{ if(net.client) net.client.publish(`arx7/${net.code}/${to}`,JSON.stringify(o),{qos:q}); };
+const b64=b=>{let t='';for(const x of b) t+=String.fromCharCode(x);return btoa(t);};
+const unb64=t=>Uint8Array.from(atob(t),c=>c.charCodeAt(0));
+const newKey=()=>b64(crypto.getRandomValues(new Uint8Array(16))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+const importKey=k=>crypto.subtle.importKey('raw',unb64(k.replace(/-/g,'+').replace(/_/g,'/')),'AES-GCM',false,['encrypt','decrypt']);
+const gcm=(iv,ch)=>({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(ch)});
+async function seal(key,ch,o){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ct=new Uint8Array(await crypto.subtle.encrypt(gcm(iv,ch),key,new TextEncoder().encode(JSON.stringify(o))));
+  const all=new Uint8Array(12+ct.length); all.set(iv); all.set(ct,12);
+  return b64(all);
+}
+async function unseal(key,ch,text){
+  const all=unb64(text);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt(gcm(all.slice(0,12),ch),key,all.slice(12))));
+}
+const pub=(to,o,q=1)=>{
+  const c=net.client, ch=net.code+'/'+to, key=net.crypto;
+  if(!c) return outbox;
+  return outbox=outbox.then(async()=>{ c.publish('arx7/'+ch,await seal(key,ch,o),{qos:q}); }).catch(e=>console.warn(e));
+};
 const toHost=(o,q)=>pub('h',o,q), toAll=(o,q)=>pub('g',o,q);
 function refresh(){ if(!inGame) showMenu(); }
 function status(t){ net.status=t; refresh(); }
@@ -261,19 +288,29 @@ function leave(msg){
   const c=net.client;
   if(c){
     if(net.host) toAll({t:'bye'}); else toHost({t:'bye',id:myId});
-    c.end();
+    outbox.then(()=>c.end());
   }
+  seq++; pending={};
   micOff();
   net={client:null,host:false,code:'',players:[],ready:false,status:''};
+  writeStore('arxRoom',null);            // keluar dengan sengaja: room dilupakan
   showMenu(msg);
 }
-function connect(code,host){
-  if(!window.mqtt) return showMenu('Layanan online gagal dimuat, cek internet lalu muat ulang');
-  const opt={clientId:'arx7_'+myId,connectTimeout:10000,reconnectPeriod:2000,queueQoSZero:false};
-  if(!host) opt.will={topic:`arx7/${code}/h`,payload:JSON.stringify({t:'bye',id:myId}),qos:1};
+async function connect(code,host,key,resume=false){
+  if(!window.mqtt||!window.crypto?.subtle) return showMenu('Layanan online gagal dimuat. Buka lewat https dan cek internet');
+  const id=++seq;
+  let ck, will;
+  try{
+    ck=await importKey(key);
+    if(!host) will={topic:`arx7/${code}/h`,payload:await seal(ck,code+'/h',{t:'bye',id:myId}),qos:1};
+  }catch(e){ return showMenu('Link undangan tidak valid'); }
+  if(id!==seq) return;
+  const opt={clientId:'arx7_'+myId+'_'+rand(),connectTimeout:10000,reconnectPeriod:2000,queueQoSZero:false};
+  if(will) opt.will=will;
   const c=mqtt.connect(BROKER,opt);
-  net={client:c,host,code,players:host?[profile()]:[],ready:false,status:'Menghubungi server...'};
-  seen={}; hostSeen=joinAt=Date.now();
+  net={client:c,host,code,key,crypto:ck,resume,players:host?[profile()]:[],ready:false,status:'Menghubungi server...'};
+  seen={}; pending={}; hostSeen=joinAt=Date.now();
+  saveRoom();
   c.on('connect',()=>c.subscribe(`arx7/${code}/${host?'h':'g'}`,{qos:1},err=>{
     if(net.client!==c) return;
     if(err) return leave('Gagal masuk room, coba lagi');
@@ -282,33 +319,48 @@ function connect(code,host){
   }));
   c.on('connect',()=>c.subscribe(`arx7/${code}/v`));
   c.on('message',(topic,data)=>{
-    if(net.client!==c) return;
-    let d; try{ d=JSON.parse(data.toString()); }catch(e){ return; }
-    if(topic.endsWith('/v')) onVoice(d); else if(net.host) onHost(d); else onGuest(d);
+    const to=topic.split('/')[2], text=data.toString();
+    inbox=inbox.then(async()=>{
+      let d; try{ d=await unseal(ck,code+'/'+to,text); }catch(e){ return; }   // bukan dari pemegang kunci
+      if(net.client!==c) return;
+      if(to==='v') onVoice(d); else if(net.host) onHost(d); else onGuest(d);
+    }).catch(e=>console.warn(e));
   });
   c.on('close',()=>{ if(net.client===c&&net.status!=='Server terputus, menyambung ulang...') status('Server terputus, menyambung ulang...'); });
   c.on('error',e=>console.warn(e));
   refresh();
 }
-function createRoom(){ connect(Math.random().toString(36).slice(2,7).toUpperCase().padEnd(5,'X'),true); }
-function joinRoom(code){
-  code=code.toUpperCase().replace(/[^A-Z0-9]/g,'');
-  if(code.length!==5) return showMenu('Kode room harus 5 karakter');
+function createRoom(){ banned=[]; approved=[]; connect(Math.random().toString(36).slice(2,7).toUpperCase().padEnd(5,'X'),true,newKey()); }
+function joinRoom(link){
+  const room=/[?&]room=([A-Za-z0-9]{5})/.exec(link), key=/#k=([\w-]{22})/.exec(link);
+  if(!room||!key) return showMenu('Tempel link undangan lengkap dari host');
   prepare();                              // izin kamera berjalan bersamaan dengan koneksi
-  connect(code,false);
+  connect(room[1].toUpperCase(),false,key[1]);
+}
+function admit(id){
+  const p=pending[id];
+  if(!p) return;
+  if(net.players.length>=MAX) return status('Room penuh');
+  delete pending[id]; approved.push(id); saveRoom();
+  seen[id]=Date.now(); net.players.push(p); net.status='Room aktif'; lobby();
 }
 function onHost(d){
   if(d.t==='hello'){
     const p=clean(d.p||{}), i=net.players.findIndex(x=>x.id===p.id);
-    if(!p.id) return;
-    if(i<0&&net.players.length>=MAX) return toAll({t:'full',to:p.id});
+    if(!p.id||p.id===myId) return;
+    if(banned.includes(p.id)) return toAll({t:'kick',to:p.id});
     seen[p.id]=Date.now();
-    if(i<0) net.players.push(p); else net.players[i]=p;
-    net.status='Room aktif'; lobby();
+    if(i>=0){ net.players[i]=p; return lobby(); }
+    if(net.players.length>=MAX) return toAll({t:'full',to:p.id});
+    const isNew=!pending[p.id];
+    pending[p.id]=p;
+    if(approved.includes(p.id)) return admit(p.id);
+    toAll({t:'wait',to:p.id});
+    if(isNew){ voiceInfo(p.name+' minta bergabung'); refresh(); }
   } else if(d.t==='ping'){
     if(net.players.some(p=>p.id===d.id)) seen[d.id]=Date.now(); else toAll({t:'who',to:d.id});
   } else if(d.t==='bye'){
-    net.players=net.players.filter(p=>p.id!==d.id||p.id===myId); lobby();
+    net.players=net.players.filter(p=>p.id!==d.id||p.id===myId); delete pending[d.id]; lobby();
   } else if(d.t==='hit'&&inGame&&d.g===gameId&&score[d.id]){
     d.ids.forEach(i=>enemies[i]&&applyHit(enemies[i],Math.min(20,+d.dmg||1),d.id));
   }
@@ -324,6 +376,8 @@ function onGuest(d){
   } else if(d.t==='full'&&d.to===myId) leave('Room penuh (maksimal 5 pemain)');
   else if(d.t==='who'&&d.to===myId) hello();
   else if(d.t==='bye') leave('Host menutup room');
+  else if(d.t==='kick'&&d.to===myId) leave('Kamu dikeluarkan oleh host');
+  else if(d.t==='wait'&&d.to===myId){ net.resume=true; if(net.status!=='Menunggu persetujuan host...') status('Menunggu persetujuan host...'); }
   else if(d.t==='start'){
     const list=d.players.map(clean);
     if(list.some(p=>p.id===myId)) start(d.level,list,d.g);
@@ -347,8 +401,10 @@ setInterval(()=>{
     if(net.players.length!==n) lobby();
   } else {
     if(net.ready) toHost({t:'ping',id:myId},0); else hello();
-    if(!net.ready&&now-joinAt>25000) leave('Room tidak ditemukan. Cek kode dan pastikan host masih membuka game');
-    else if(net.ready&&now-hostSeen>20000) leave('Host terputus');
+    if(net.ready&&now-hostSeen>20000){      // host memuat ulang / terputus: tetap menunggu
+      net.ready=false; net.resume=true; inGame=false;
+      status('Menunggu host kembali...');
+    } else if(!net.ready&&!net.resume&&now-joinAt>25000) leave('Room tidak ditemukan. Cek kode dan pastikan host masih membuka game');
   }
 },2000);
 document.addEventListener('visibilitychange',()=>{     // kembali dari aplikasi lain
@@ -357,11 +413,24 @@ document.addEventListener('visibilitychange',()=>{     // kembali dari aplikasi 
   if(!net.client.connected) net.client.reconnect(); else hello();
 });
 async function invite(){
-  const url=location.origin+location.pathname+'?room='+net.code;
+  const url=location.origin+location.pathname+'?room='+net.code+'#k='+net.key;
   try{
-    if(navigator.share) await navigator.share({title:'AR Exterminator',text:'Ayo main bareng! Kode: '+net.code,url});
+    if(navigator.share) await navigator.share({title:'AR Exterminator',text:'Ayo main bareng!',url});
     else { await navigator.clipboard.writeText(url); showMenu('Link undangan disalin'); }
-  }catch(e){ if(e.name!=='AbortError') showMenu('Bagikan kode: '+net.code); }
+  }catch(e){ if(e.name!=='AbortError') showMenu('Salin link ini: '+esc(url)); }
+}
+function kick(id){
+  banned.push(id); approved=approved.filter(x=>x!==id); delete pending[id]; kickAsk=''; saveRoom();
+  toAll({t:'kick',to:id});
+  net.players=net.players.filter(p=>p.id!==id); lobby();
+}
+function resumeRoom(){
+  let r; try{ r=JSON.parse(readStore('arxRoom')); }catch(e){}
+  if(!r||!/^[A-Z0-9]{5}$/.test(r.code)||Date.now()-r.time>43200000) return;   // berlaku 12 jam
+  if(invited&&invited!==r.code) return;                    // link undangan baru diutamakan
+  if(!r.host&&!r.key) return;                              // room versi lama tanpa kunci
+  banned=r.banned||[]; approved=r.approved||[]; tab='duo';
+  connect(r.code,!!r.host,r.key||newKey(),true);
 }
 function applyScore(sc){
   const gain=Number(sc[myId]?.p||0)-(score[myId]?.p||0);
@@ -445,7 +514,7 @@ async function cycleMic(){
   voiceUI();
 }
 function onVoice(d){
-  if(d.id===myId||!speaker||!ac||typeof d.a!=='string'||d.a.length>100000) return;
+  if(d.id===myId||!net.ready||!net.players.some(p=>p.id===d.id)||!speaker||!ac||typeof d.a!=='string'||d.a.length>100000) return;
   const bytes=Uint8Array.from(atob(d.a),c=>c.charCodeAt(0));
   ac.decodeAudioData(bytes.buffer,buf=>{
     const src=ac.createBufferSource(), now=ac.currentTime;
@@ -524,7 +593,7 @@ function showMenu(message=''){
   }
   if(tab==='stage') STAGES.forEach((st,i)=>{
     const lock=i>save.unlocked;
-    card(enemyIcon(st),`<b>${i+1}. ${st.name}</b><small>${st.count} musuh, HP ${st.hp}, ${st.time} detik</small>${bar('Bahaya',(i+1)/STAGES.length)}`,
+    card(enemyIcon(st),`<b>${i+1}. ${st.name}</b><small>${st.count===1?'1 ratu per pemain':st.count+' musuh'}, HP ${st.hp}, ${st.time} detik</small>${bar('Bahaya',(i+1)/STAGES.length)}`,
       lock?'🔒':'MAIN ▶',()=>pick(i),i===save.unlocked,lock||isGuest());
   });
   if(tab==='weapon') for(const [k,w] of Object.entries(WEAPONS)){
@@ -547,13 +616,21 @@ function showMenu(message=''){
   if(tab==='duo'){
     if(!net.client){
       btn('➕ Buat room (jadi host)',createRoom);
-      const i=input(invited,'Kode room dari teman'); i.maxLength=5;
+      const i=input(invited?location.href:'','Tempel link undangan di sini');
       btn('🔗 Gabung room',()=>joinRoom(i.value));
     } else {
       list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b><br><small>${esc(net.status)}</small><br><small>Pemain ${net.players.length} dari ${MAX}</small></p>`;
+      if(net.host) for(const p of Object.values(pending)){
+        card(avatar(p),`<b>${esc(p.name)}</b><small>Minta bergabung</small>`,'✔ Terima',()=>admit(p.id),true);
+        btn('✖ Tolak '+p.name,()=>kick(p.id));
+      }
       for(let i=0;i<MAX;i++){
         const p=net.players[i];
-        if(p) card(avatar(p),`<b>${esc(p.name)}</b><small>${p.id===myId?'Kamu':'Siap main'}</small>`,i===0?'HOST':'P'+(i+1),null,p.id===myId);
+        if(p){
+          const can=net.host&&p.id!==myId;
+          card(avatar(p),`<b>${esc(p.name)}</b><small>${p.id===myId?'Kamu':can&&kickAsk===p.id?'Tap sekali lagi untuk mengeluarkan':'Siap main'}</small>`,
+            can?'✖ Kick':i===0?'HOST':'P'+(i+1),can?()=>{ if(kickAsk===p.id) kick(p.id); else {kickAsk=p.id; showMenu();} }:null,p.id===myId);
+        }
         else card(avatar({}),'<small>Slot kosong</small>','P'+(i+1),null,false,true);
       }
       if(net.host){
@@ -598,7 +675,7 @@ async function start(i,list,g){
   roster=list; gameId=g;
   level=i; S={...STAGES[i]};
   const n=roster.length;                  // makin ramai, musuh makin banyak
-  if(S.count===1) S.hp=Math.round(S.hp*(1+.6*(n-1))); else S.count=Math.ceil(S.count*(1+.4*(n-1)));
+  if(S.count===1){ S.count=n; S.boss=true; } else S.count=Math.ceil(S.count*(1+.4*(n-1)));
   score=Object.fromEntries(roster.map(p=>[p.id,{k:0,p:0}]));
   kills=0; enemies=[]; fx=[]; spawned=false; reloadEnd=0; view=null;
   for(const k in WEAPONS) ammo[k]=magOf(k);
@@ -613,7 +690,7 @@ function spawn(){
   head=Math.atan2(view.f[0],view.f[1]); spawned=true;   // posisi musuh relatif ke arah awal pemain
   if(isGuest()) return;                            // tamu menerima musuh dari host
   enemies=Array.from({length:S.count},(_,i)=>({
-    az:(Math.random()*2-1)*(i<3?25:100)*RAD, el:(Math.random()*45-28)*RAD,
+    az:S.boss?(i-(S.count-1)/2)*35*RAD:(Math.random()*2-1)*(i<3?25:100)*RAD, el:(Math.random()*45-28)*RAD,
     va:(Math.random()<.5?-1:1)*(.001+Math.random()*.002)*S.speed, ve:(Math.random()-.5)*.003*S.speed,
     size:S.size*(.85+Math.random()*.3), hp:S.hp, dead:0, hurt:0
   }));
@@ -853,7 +930,12 @@ canvas.onpointermove=e=>{
   yaw-=e.movementX/focal; pitch=Math.max(-1.2,Math.min(1.2,pitch+e.movementY/focal));
 };
 showMenu();
+resumeRoom();
+// setelah muat ulang, sentuhan pertama mengaktifkan lagi suara dan sensor
+addEventListener('click',()=>{
+  initAudio();
+  if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission) DeviceOrientationEvent.requestPermission().catch(()=>{});
+},{once:true});
 </script>
 </body>
 </html>
-
