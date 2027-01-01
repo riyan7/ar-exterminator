@@ -86,6 +86,9 @@ nav button{font-size:.78rem;padding:.8rem .2rem}
   #weaponBar{flex-direction:row;right:8.5rem;bottom:1rem}
   #voice{bottom:5.5rem}
 }
+#ask{position:fixed;left:50%;top:5.5rem;transform:translateX(-50%);width:min(92%,360px);z-index:8;background:#143246;border:2px solid #ffc62b;border-radius:10px;padding:.8rem;text-align:center}
+#ask button{margin:.6rem .3rem 0;padding:.7rem 1.2rem;border:0;border-radius:6px;color:#fff;font:inherit;background:#15803d}
+#ask #noBtn{background:#b91c1c}
 </style>
 </head>
 <body>
@@ -104,6 +107,7 @@ nav button{font-size:.78rem;padding:.8rem .2rem}
   <button id="resumeBtn" class="item on">▶ Lanjut main</button>
   <button id="quitBtn" class="item">✖ Keluar ke menu</button>
 </div>
+<div id="ask" class="hidden"><b id="askName"></b><br><button id="yesBtn">✔ Terima</button><button id="noBtn">✖ Tolak</button></div>
 <div id="menu"></div>
 
 <script>
@@ -276,7 +280,57 @@ const pub=(to,o,q=1)=>{
   return outbox=outbox.then(async()=>{ c.publish('arx7/'+ch,await seal(key,ch,o),{qos:q}); }).catch(e=>console.warn(e));
 };
 const toHost=(o,q)=>pub('h',o,q), toAll=(o,q)=>pub('g',o,q);
-function refresh(){ if(!inGame) showMenu(); }
+function askUI(){
+  const p=net.host?Object.values(pending)[0]:null;
+  $('ask').classList.toggle('hidden',!p);
+  if(!p) return;
+  $('askName').textContent=p.name+' minta bergabung';
+  $('yesBtn').onclick=()=>admit(p.id);
+  $('noBtn').onclick=()=>kick(p.id);
+}
+function refresh(){ askUI(); if(!inGame) showMenu(); }
+
+/* ===== GABUNG DENGAN KODE: kunci room dikirim terenkripsi setelah host menerima ===== */
+const ecdh=()=>crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},false,['deriveKey']);
+const pubOf=async pair=>b64(new Uint8Array(await crypto.subtle.exportKey('raw',pair.publicKey)));
+const shared=async(priv,other)=>crypto.subtle.deriveKey(
+  {name:'ECDH',public:await crypto.subtle.importKey('raw',unb64(other),{name:'ECDH',namedCurve:'P-256'},false,[])},
+  priv,{name:'AES-GCM',length:128},false,['encrypt','decrypt']);
+const plain=(c,code,o)=>c.publish(`arx7/${code}/k`,JSON.stringify(o),{qos:1});
+async function joinByCode(code){
+  if(!window.mqtt||!window.crypto?.subtle) return showMenu('Layanan online gagal dimuat. Buka lewat https dan cek internet');
+  const id=++seq, pair=await ecdh(), pk=await pubOf(pair);
+  if(id!==seq) return;
+  const c=mqtt.connect(BROKER,{clientId:'arx7_'+myId+'_'+rand(),connectTimeout:10000,reconnectPeriod:2000});
+  const ask=()=>plain(c,code,{t:'ask',id:myId,name:save.name,pk});
+  net={client:c,host:false,code,players:[],ready:false,asking:ask,status:'Menghubungi server...'};
+  joinAt=Date.now();
+  c.on('connect',()=>c.subscribe(`arx7/${code}/k`,{qos:1},()=>{ if(net.client===c){ ask(); status('Mencari host...'); } }));
+  c.on('message',async(topic,data)=>{
+    let d; try{ d=JSON.parse(data.toString()); }catch(e){ return; }
+    if(net.client!==c||d.to!==myId) return;
+    if(d.t==='wait'){ net.waiting=true; if(net.status!=='Menunggu persetujuan host...') status('Menunggu persetujuan host...'); }
+    else if(d.t==='no') leave('Permintaan ditolak host');
+    else if(d.t==='key'){
+      let key;
+      try{ key=(await unseal(await shared(pair.privateKey,d.pk),code+'/k',d.box)).k; }catch(e){ return; }
+      if(net.client!==c) return;
+      c.end(); connect(code,false,key,true);
+    }
+  });
+  refresh();
+}
+async function onKey(d){
+  if(d.t!=='ask'||typeof d.pk!=='string') return;
+  const p={...clean({id:d.id,name:d.name}),pk:d.pk};
+  if(!p.id) return;
+  if(banned.includes(p.id)) return plain(net.client,net.code,{t:'no',to:p.id});
+  const isNew=!pending[p.id];
+  pending[p.id]=p;
+  if(approved.includes(p.id)) return admit(p.id);
+  plain(net.client,net.code,{t:'wait',to:p.id});
+  if(isNew) refresh();
+}
 function status(t){ net.status=t; refresh(); }
 function lobby(){ toAll({t:'lobby',players:net.players}); refresh(); }
 function hello(){
@@ -287,10 +341,11 @@ function hello(){
 function leave(msg){
   const c=net.client;
   if(c){
-    if(net.host) toAll({t:'bye'}); else toHost({t:'bye',id:myId});
+    if(net.host) toAll({t:'bye'}); else if(!net.asking) toHost({t:'bye',id:myId});
     outbox.then(()=>c.end());
   }
   seq++; pending={};
+  $('ask').classList.add('hidden');
   micOff();
   net={client:null,host:false,code:'',players:[],ready:false,status:''};
   writeStore('arxRoom',null);            // keluar dengan sengaja: room dilupakan
@@ -318,8 +373,10 @@ async function connect(code,host,key,resume=false){
     else { hello(); status('Mencari host...'); }
   }));
   c.on('connect',()=>c.subscribe(`arx7/${code}/v`));
+  if(host) c.on('connect',()=>c.subscribe(`arx7/${code}/k`));
   c.on('message',(topic,data)=>{
     const to=topic.split('/')[2], text=data.toString();
+    if(to==='k'){ if(host&&net.client===c){ try{ onKey(JSON.parse(text)).catch(e=>console.warn(e)); }catch(e){} } return; }
     inbox=inbox.then(async()=>{
       let d; try{ d=await unseal(ck,code+'/'+to,text); }catch(e){ return; }   // bukan dari pemegang kunci
       if(net.client!==c) return;
@@ -333,15 +390,25 @@ async function connect(code,host,key,resume=false){
 function createRoom(){ banned=[]; approved=[]; connect(Math.random().toString(36).slice(2,7).toUpperCase().padEnd(5,'X'),true,newKey()); }
 function joinRoom(link){
   const room=/[?&]room=([A-Za-z0-9]{5})/.exec(link), key=/#k=([\w-]{22})/.exec(link);
-  if(!room||!key) return showMenu('Tempel link undangan lengkap dari host');
+  if(!room||!key){
+    const code=link.toUpperCase().replace(/[^A-Z0-9]/g,'');
+    if(code.length!==5) return showMenu('Isi kode 5 huruf atau tempel link undangan');
+    prepare(); return joinByCode(code);
+  }
   prepare();                              // izin kamera berjalan bersamaan dengan koneksi
   connect(room[1].toUpperCase(),false,key[1]);
 }
-function admit(id){
+async function admit(id){
   const p=pending[id];
   if(!p) return;
   if(net.players.length>=MAX) return status('Room penuh');
-  delete pending[id]; approved.push(id); saveRoom();
+  if(p.pk){                                   // gabung lewat kode: kirim kunci room
+    delete pending[id]; if(!approved.includes(id)) approved.push(id); saveRoom(); refresh();
+    const c=net.client, code=net.code, pair=await ecdh();
+    const box=await seal(await shared(pair.privateKey,p.pk),code+'/k',{k:net.key});
+    return plain(c,code,{t:'key',to:id,pk:await pubOf(pair),box});
+  }
+  delete pending[id]; if(!approved.includes(id)) approved.push(id); saveRoom();
   seen[id]=Date.now(); net.players.push(p); net.status='Room aktif'; lobby();
 }
 function onHost(d){
@@ -394,6 +461,11 @@ function onGuest(d){
 setInterval(()=>{
   if(!net.client) return;
   const now=Date.now();
+  if(net.asking){
+    net.asking();
+    if(!net.waiting&&now-joinAt>25000) leave('Room tidak ditemukan. Cek kode dan pastikan host membuka game versi terbaru');
+    return;
+  }
   if(net.host){
     toAll({t:'beat'},0);
     const n=net.players.length;
@@ -420,6 +492,7 @@ async function invite(){
   }catch(e){ if(e.name!=='AbortError') showMenu('Salin link ini: '+esc(url)); }
 }
 function kick(id){
+  if(pending[id]?.pk) plain(net.client,net.code,{t:'no',to:id});
   banned.push(id); approved=approved.filter(x=>x!==id); delete pending[id]; kickAsk=''; saveRoom();
   toAll({t:'kick',to:id});
   net.players=net.players.filter(p=>p.id!==id); lobby();
@@ -616,7 +689,7 @@ function showMenu(message=''){
   if(tab==='duo'){
     if(!net.client){
       btn('➕ Buat room (jadi host)',createRoom);
-      const i=input(invited?location.href:'','Tempel link undangan di sini');
+      const i=input(invited?location.href:'','Kode 5 huruf atau link undangan');
       btn('🔗 Gabung room',()=>joinRoom(i.value));
     } else {
       list.innerHTML=`<p class="field">Kode room: <b>${esc(net.code)}</b><br><small>${esc(net.status)}</small><br><small>Pemain ${net.players.length} dari ${MAX}</small></p>`;
